@@ -250,7 +250,7 @@ def parse_allowed_hosts(extra: str | None = None, bind_host: str | None = None) 
             hosts.add(norm)
     if bind_host:
         norm = normalize_host(bind_host.strip())
-        if norm and norm not in ("0.0.0.0", "::"):
+        if norm and norm not in ("0.0.0.0", "::"):  # nosec B104 - not a bind
             hosts.add(norm)
     return hosts
 
