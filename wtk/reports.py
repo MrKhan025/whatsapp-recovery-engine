@@ -14,7 +14,9 @@ Generates all 8 forensic report and evidence formats:
 from __future__ import annotations
 
 import csv
+import io
 import json
+import os
 import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
@@ -23,7 +25,7 @@ from typing import Any
 from reportlab.lib.pagesizes import A4
 from reportlab.pdfgen import canvas
 
-from .security import dual_checksum_file
+from .security import dual_checksum_file, ensure_private_dir, sanitize_csv_cell, write_private_file
 
 STANDARD_LIMITATIONS = [
     "Offline-first inventory and analysis only: no telemetry, cloud upload, or external network calls.",
@@ -41,21 +43,21 @@ def _utc_now() -> str:
 def write_json(report: dict[str, Any], output: Path | str, filename: str = "recovery-scan.json") -> Path:
     """Write a structured JSON forensic report to `output / filename`."""
     out_dir = Path(output)
-    out_dir.mkdir(parents=True, exist_ok=True)
+    ensure_private_dir(out_dir)
     enriched = {
         "report_generated_at": _utc_now(),
         **report,
         "limitations": report.get("limitations", STANDARD_LIMITATIONS),
     }
     target = out_dir / filename
-    target.write_text(json.dumps(enriched, indent=2, ensure_ascii=False), encoding="utf-8")
+    write_private_file(target, json.dumps(enriched, indent=2, ensure_ascii=False))
     return target
 
 
 def write_csv_inventory(report: dict[str, Any], output: Path | str, filename: str = "file-inventory.csv") -> Path:
     """Write a complete CSV file inventory with SHA-256 and SHA-512 checksums, categories, and flags."""
     out_dir = Path(output)
-    out_dir.mkdir(parents=True, exist_ok=True)
+    ensure_private_dir(out_dir)
     target = out_dir / filename
 
     entries = report.get("entries", [])
@@ -86,36 +88,37 @@ def write_csv_inventory(report: dict[str, Any], output: Path | str, filename: st
         "sqlite_integrity",
         "warnings",
     ]
-    with target.open("w", newline="", encoding="utf-8") as f:
-        writer = csv.DictWriter(f, fieldnames=fieldnames)
-        writer.writeheader()
-        for e in entries:
-            sqlite_info = e.get("sqlite") or {}
-            ts_meta = e.get("timestamp_meta") or {}
-            warns = list(e.get("warnings") or [])
-            if e.get("corruption_reason"):
-                warns.append(str(e["corruption_reason"]))
-            writer.writerow({
-                "name": e.get("name", ""),
-                "relative_path": e.get("relative_path", e.get("name", "")),
-                "path": e.get("path", ""),
-                "kind": e.get("kind", ""),
-                "category": e.get("category", ""),
-                "size_bytes": e.get("size", 0),
-                "modified_timestamp": e.get("modified", 0),
-                "modified_iso": e.get("modified_iso", ""),
-                "reconstructed_date": ts_meta.get("reconstructed_date", ""),
-                "timestamp_drift_detected": bool(ts_meta.get("timestamp_drift_detected", False)),
-                "sha256": e.get("sha256", ""),
-                "sha512": e.get("sha512", ""),
-                "mime": e.get("mime", ""),
-                "corrupt": bool(e.get("corrupt", False)),
-                "orphaned": bool(e.get("orphaned", False)),
-                "is_duplicate": e.get("sha256") in dup_hashes,
-                "encrypted": bool(e.get("encrypted", False)),
-                "sqlite_integrity": sqlite_info.get("integrity", ""),
-                "warnings": "; ".join(warns),
-            })
+    buf = io.StringIO(newline="")
+    writer = csv.DictWriter(buf, fieldnames=fieldnames)
+    writer.writeheader()
+    for e in entries:
+        sqlite_info = e.get("sqlite") or {}
+        ts_meta = e.get("timestamp_meta") or {}
+        warns = list(e.get("warnings") or [])
+        if e.get("corruption_reason"):
+            warns.append(str(e["corruption_reason"]))
+        writer.writerow({k: sanitize_csv_cell(v) for k, v in {
+            "name": e.get("name", ""),
+            "relative_path": e.get("relative_path", e.get("name", "")),
+            "path": e.get("path", ""),
+            "kind": e.get("kind", ""),
+            "category": e.get("category", ""),
+            "size_bytes": e.get("size", 0),
+            "modified_timestamp": e.get("modified", 0),
+            "modified_iso": e.get("modified_iso", ""),
+            "reconstructed_date": ts_meta.get("reconstructed_date", ""),
+            "timestamp_drift_detected": bool(ts_meta.get("timestamp_drift_detected", False)),
+            "sha256": e.get("sha256", ""),
+            "sha512": e.get("sha512", ""),
+            "mime": e.get("mime", ""),
+            "corrupt": bool(e.get("corrupt", False)),
+            "orphaned": bool(e.get("orphaned", False)),
+            "is_duplicate": e.get("sha256") in dup_hashes,
+            "encrypted": bool(e.get("encrypted", False)),
+            "sqlite_integrity": sqlite_info.get("integrity", ""),
+            "warnings": "; ".join(warns),
+        }.items()})
+    write_private_file(target, buf.getvalue())
     return target
 
 
@@ -126,7 +129,7 @@ def write_media_recovery_report(
 ) -> Path:
     """Generate a dedicated Media Recovery Report with category breakdowns, orphaned media, duplicates, and corrupt files."""
     out_dir = Path(output)
-    out_dir.mkdir(parents=True, exist_ok=True)
+    ensure_private_dir(out_dir)
     media_entries = [e for e in report.get("entries", []) if e.get("kind") == "media"]
     corrupt_entries = [e for e in media_entries if e.get("corrupt")]
 
@@ -172,7 +175,7 @@ def write_media_recovery_report(
         "limitations": STANDARD_LIMITATIONS,
     }
     target = out_dir / filename
-    target.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+    write_private_file(target, json.dumps(payload, indent=2, ensure_ascii=False))
     return target
 
 
@@ -183,7 +186,7 @@ def write_database_health_report(
 ) -> Path:
     """Generate a dedicated Database & Backup Health Report."""
     out_dir = Path(output)
-    out_dir.mkdir(parents=True, exist_ok=True)
+    ensure_private_dir(out_dir)
     backup_health = report.get("backup_health", {})
     chat_dbs = report.get("chat_databases", [])
 
@@ -207,7 +210,7 @@ def write_database_health_report(
         "limitations": STANDARD_LIMITATIONS,
     }
     target = out_dir / filename
-    target.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+    write_private_file(target, json.dumps(payload, indent=2, ensure_ascii=False))
     return target
 
 
@@ -218,7 +221,7 @@ def write_backup_comparison_report(
 ) -> Path:
     """Write a structured Backup Comparison Report."""
     out_dir = Path(output)
-    out_dir.mkdir(parents=True, exist_ok=True)
+    ensure_private_dir(out_dir)
     payload = {
         "report_type": "backup_comparison_report",
         "generated_at": _utc_now(),
@@ -226,7 +229,7 @@ def write_backup_comparison_report(
         "limitations": STANDARD_LIMITATIONS,
     }
     target = out_dir / filename
-    target.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+    write_private_file(target, json.dumps(payload, indent=2, ensure_ascii=False))
     return target
 
 
@@ -238,7 +241,7 @@ def write_verification_certificate(
 ) -> dict[str, Path]:
     """Write both JSON and printable PDF Recovery Verification Certificates."""
     out_dir = Path(output)
-    out_dir.mkdir(parents=True, exist_ok=True)
+    ensure_private_dir(out_dir)
 
     cert_payload = {
         "report_type": "recovery_verification_certificate",
@@ -251,7 +254,7 @@ def write_verification_certificate(
         ],
     }
     json_target = out_dir / json_filename
-    json_target.write_text(json.dumps(cert_payload, indent=2, ensure_ascii=False), encoding="utf-8")
+    write_private_file(json_target, json.dumps(cert_payload, indent=2, ensure_ascii=False))
 
     pdf_target = out_dir / pdf_filename
     pdf = canvas.Canvas(str(pdf_target), pagesize=A4)
@@ -291,13 +294,14 @@ def write_verification_certificate(
             y = height - 48
 
     pdf.save()
+    os.chmod(pdf_target, 0o600)
     return {"json": json_target, "pdf": pdf_target}
 
 
 def write_pdf(report: dict[str, Any], output: Path | str, filename: str = "recovery-report.pdf") -> Path:
     """Generate a comprehensive multi-section PDF forensic scan report."""
     out_dir = Path(output)
-    out_dir.mkdir(parents=True, exist_ok=True)
+    ensure_private_dir(out_dir)
     target = out_dir / filename
     pdf = canvas.Canvas(str(target), pagesize=A4)
     _, height = A4
@@ -363,13 +367,14 @@ def write_pdf(report: dict[str, Any], output: Path | str, filename: str = "recov
             y = height - 45
 
     pdf.save()
+    os.chmod(target, 0o600)
     return target
 
 
 def write_forensic_bundle(output: Path | str, filename: str = "forensic-evidence-bundle.zip") -> Path:
     """Package all generated reports in `output` into a single `.zip` bundle with `SHA256SUMS.txt` and `SHA512SUMS.txt`."""
     out_dir = Path(output)
-    out_dir.mkdir(parents=True, exist_ok=True)
+    ensure_private_dir(out_dir)
     bundle_path = out_dir / filename
 
     report_artifacts = [
@@ -400,6 +405,7 @@ def write_forensic_bundle(output: Path | str, filename: str = "forensic-evidence
         zf.writestr("SHA256SUMS.txt", "\n".join(sha256_lines) + "\n")
         zf.writestr("SHA512SUMS.txt", "\n".join(sha512_lines) + "\n")
 
+    os.chmod(bundle_path, 0o600)
     return bundle_path
 
 

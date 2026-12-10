@@ -10,7 +10,7 @@ import json
 from pathlib import Path
 from typing import Any
 
-from .verification import preview_recovery_operation, verified_export
+from .verification import preview_recovery_operation, verified_export, verify_certificate
 
 
 def compare_snapshots(old: dict[str, Any], new: dict[str, Any]) -> dict[str, Any]:
@@ -103,5 +103,6 @@ __all__ = [
     "compare_multiple_snapshots",
     "load_snapshot",
     "verified_export",
+    "verify_certificate",
     "preview_recovery_operation",
 ]

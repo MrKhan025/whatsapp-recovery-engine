@@ -201,7 +201,7 @@
             </div>
             <button type="button" id="previewExportBtn" class="secondary-btn">Preview Selected Export</button>
           </div>
-          <div id="exportPreviewOutput" class="subcard" style="margin-top:12px;">
+          <div id="exportPreviewOutput" class="subcard u-margin-top-12px">
             <p class="empty">Select media in the Media Recovery tab and click "Preview Selected Export" to inspect pre-flight checks.</p>
           </div>
         </div>
@@ -362,7 +362,7 @@
             </div>
           </div>
           <div id="timelineChartBox" class="chart-box"></div>
-          <h3 style="margin-top:16px;">Detected Conversation Gaps</h3>
+          <h3 class="u-margin-top-16px">Detected Conversation Gaps</h3>
           <div id="timelineGapsBox">
             <p class="empty">Scan a directory containing a chat database or export to inspect conversation gaps.</p>
           </div>
@@ -379,8 +379,8 @@
             </div>
             <button type="button" id="refreshAdbBtn" class="secondary-btn">Refresh ADB Status</button>
           </div>
-          <div id="adbStatusBox" class="subcard" style="margin-top:14px;"></div>
-          <div class="grid-2" style="margin-top:16px;">
+          <div id="adbStatusBox" class="subcard u-margin-top-14px"></div>
+          <div class="grid-2 u-margin-top-16px">
             <div class="subcard">
               <h3>Discovered / Standard WhatsApp Paths</h3>
               <ul id="adbWaPaths" class="clean-list"></ul>
@@ -406,7 +406,7 @@
               <button type="button" id="generateManifestBtn">Generate Evidence Manifest</button>
             </div>
           </div>
-          <div id="manifestOutputBox" class="subcard" hidden style="margin-bottom:14px;"></div>
+          <div id="manifestOutputBox" class="subcard u-margin-bottom-14px" hidden></div>
           <div class="table-wrap">
             <table>
               <thead><tr><th>Evidence ID</th><th>File</th><th>Category</th><th>Acquired (UTC)</th><th>SHA-256</th><th>SHA-512 (Prefix)</th></tr></thead>
@@ -527,7 +527,9 @@
           <div class="panel">
             <h2>Enterprise Security &amp; Local Session Auth</h2>
             <p>Manage local session tokens, CSRF protection, path/symlink guards, and dependency vulnerability posture.</p>
-            <div class="quick-actions" style="margin:12px 0;">
+            <div class="quick-actions u-margin-12px-0">
+              <label for="bootstrapToken" class="u-block">Access token (only needed when authentication is enforced / remote mode)</label>
+              <input type="password" id="bootstrapToken" autocomplete="off" placeholder="Paste the access token printed at server start">
               <button type="button" id="issueSessionBtn" class="secondary-btn">Generate New Session &amp; CSRF Token</button>
             </div>
             <div id="securityAuditBox" class="subcard"></div>
@@ -551,7 +553,7 @@
         <div class="grid-2">
           <div class="panel">
             <h2>Platform &amp; Analysis Settings</h2>
-            <label class="checkbox-label" style="display:block;margin:12px 0;">
+            <label class="checkbox-label u-display-block-margin-12px-0">
               <input type="checkbox" id="enableAiToggle" checked> Enable Local Offline AI-Assisted Forensic Analysis
             </label>
             <p>When enabled, heuristic summarization and anomaly explanation run 100% locally in memory with zero external calls.</p>

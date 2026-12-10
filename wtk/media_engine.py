@@ -21,13 +21,15 @@ Capabilities:
 
 from __future__ import annotations
 
+import hashlib
 import io
 import re
+from xml.sax.saxutils import escape as _xml_escape
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from .security import sha256_bytes, validate_safe_path
+from .security import ensure_private_dir, sha256_bytes, validate_safe_path, write_private_file
 
 MEDIA_MIME: dict[str, str] = {
     ".jpg": "image/jpeg",
@@ -243,6 +245,37 @@ def inspect_media_integrity(path: Path | str) -> dict[str, Any]:
     return {"corrupt": False, "header_valid": True, "signature": "generic", "reason": None}
 
 
+# Pillow identifies formats by *content*, not extension. Restricting the decoder allow-list keeps
+# exotic plugins (EPS -> Ghostscript, FlashPix, MPO, MIC, ...) away from untrusted backup media.
+SAFE_IMAGE_FORMATS = ("JPEG", "PNG", "GIF", "WEBP", "BMP")
+MAX_THUMBNAIL_SOURCE_PIXELS = 64_000_000
+MAX_THUMBNAIL_SOURCE_BYTES = 128 * 1024 * 1024
+INLINE_PREVIEW_PREFIXES = ("image/", "audio/", "video/")
+
+
+def preview_disposition(mime: str) -> str:
+    """Only passive media renders inline; documents/text/archives are forced to download."""
+    return "inline" if mime.startswith(INLINE_PREVIEW_PREFIXES) else "attachment"
+
+
+def _thumb_stem(src: Path) -> str:
+    safe = re.sub(r"[^A-Za-z0-9._-]", "_", src.stem)[:48] or "media"
+    digest = hashlib.sha256(str(src).encode("utf-8", errors="replace")).hexdigest()[:10]
+    return f"thumb_{digest}_{safe}"
+
+
+def _svg_badge(src: Path, max_dim: int) -> bytes:
+    label = _xml_escape(src.suffix.upper().lstrip(".") or "MEDIA")
+    name = _xml_escape(src.name[:18])  # file names are attacker-controlled: never interpolate raw
+    return (
+        f'<svg xmlns="http://www.w3.org/2000/svg" width="{int(max_dim)}" height="{int(max_dim)}" viewBox="0 0 160 160">'
+        '<rect width="160" height="160" rx="12" fill="#152942" stroke="#3be2b0" stroke-width="2"/>'
+        f'<text x="80" y="75" font-family="sans-serif" font-size="14" font-weight="bold" fill="#3be2b0" text-anchor="middle">{label}</text>'
+        f'<text x="80" y="102" font-family="sans-serif" font-size="10" fill="#eef5ff" text-anchor="middle">{name}</text>'
+        "</svg>"
+    ).encode("utf-8")
+
+
 def generate_media_thumbnail(
     source_path: Path | str,
     output_dir: Path | str,
@@ -250,46 +283,55 @@ def generate_media_thumbnail(
 ) -> dict[str, Any]:
     """Generate a safe thumbnail in `output_dir` without modifying `source_path`."""
     src = validate_safe_path(source_path, must_exist=True, allow_symlinks=False, reject_traversal_tokens=False)
-    out = Path(output_dir)
-    out.mkdir(parents=True, exist_ok=True)
+    out = ensure_private_dir(output_dir)
+    stem = _thumb_stem(src)
+    max_dim = max(16, min(int(max_dim), 512))
 
+    thumb_bytes: bytes | None = None
     try:
         from PIL import Image
-        with Image.open(src) as img:
-            img_copy = img.copy()
-            img_copy.thumbnail((max_dim, max_dim))
-            buf = io.BytesIO()
-            img_copy.convert("RGB").save(buf, format="JPEG", quality=80)
-            thumb_bytes = buf.getvalue()
-            target = out / f"thumb_{src.stem}.jpg"
-            target.write_bytes(thumb_bytes)
-            return {
-                "generated": True,
-                "method": "pillow_jpeg",
-                "source": str(src),
-                "thumbnail_path": str(target),
-                "size": len(thumb_bytes),
-                "sha256": sha256_bytes(thumb_bytes),
-            }
-    except Exception:
-        # Fallback for synthetic/minimal JPEGs or non-image media: generate a clean SVG thumbnail card
-        svg = (
-            f'<svg xmlns="http://www.w3.org/2000/svg" width="{max_dim}" height="{max_dim}" viewBox="0 0 160 160">'
-            f'<rect width="160" height="160" rx="12" fill="#152942" stroke="#3be2b0" stroke-width="2"/>'
-            f'<text x="80" y="75" font-family="sans-serif" font-size="14" font-weight="bold" fill="#3be2b0" text-anchor="middle">{src.suffix.upper().lstrip(".") or "MEDIA"}</text>'
-            f'<text x="80" y="102" font-family="sans-serif" font-size="10" fill="#eef5ff" text-anchor="middle">{src.name[:18]}</text>'
-            f'</svg>'
-        ).encode("utf-8")
-        target = out / f"thumb_{src.stem}.svg"
-        target.write_bytes(svg)
+
+        if src.stat().st_size <= MAX_THUMBNAIL_SOURCE_BYTES:
+            previous_limit = Image.MAX_IMAGE_PIXELS
+            Image.MAX_IMAGE_PIXELS = MAX_THUMBNAIL_SOURCE_PIXELS
+            try:
+                with Image.open(src, formats=SAFE_IMAGE_FORMATS) as img:
+                    img.draft("RGB", (max_dim * 2, max_dim * 2))  # cheap JPEG downscale-on-decode
+                    img.thumbnail((max_dim, max_dim))
+                    buf = io.BytesIO()
+                    img.convert("RGB").save(buf, format="JPEG", quality=80)
+                    thumb_bytes = buf.getvalue()
+            finally:
+                Image.MAX_IMAGE_PIXELS = previous_limit
+    except ImportError:
+        thumb_bytes = None
+    except (OSError, ValueError, TypeError, SyntaxError, MemoryError, Image.DecompressionBombError):
+        # Corrupt, oversized, or non-image media -> fall back to a safe SVG badge.
+        thumb_bytes = None
+
+    if thumb_bytes is not None:
+        target = out / f"{stem}.jpg"
+        write_private_file(target, thumb_bytes)
         return {
             "generated": True,
-            "method": "svg_badge",
+            "method": "pillow_jpeg",
             "source": str(src),
             "thumbnail_path": str(target),
-            "size": len(svg),
-            "sha256": sha256_bytes(svg),
+            "size": len(thumb_bytes),
+            "sha256": sha256_bytes(thumb_bytes),
         }
+
+    svg = _svg_badge(src, max_dim)
+    target = out / f"{stem}.svg"
+    write_private_file(target, svg)
+    return {
+        "generated": True,
+        "method": "svg_badge",
+        "source": str(src),
+        "thumbnail_path": str(target),
+        "size": len(svg),
+        "sha256": sha256_bytes(svg),
+    }
 
 
 def detect_orphaned_media(

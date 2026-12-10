@@ -15,6 +15,8 @@ from __future__ import annotations
 from datetime import datetime, timezone
 import hashlib
 import hmac
+import json
+import os
 import shutil
 import uuid
 from pathlib import Path
@@ -22,11 +24,103 @@ from typing import Any
 
 from .evidence import EVIDENCE_LEDGER
 from .media_engine import MEDIA_EXTENSIONS
-from .security import dual_checksum_file, has_symlink_in_chain, is_within
+from .security import (
+    dual_checksum_file,
+    has_symlink_in_chain,
+    is_within,
+    normalize_signing_key,
+    validate_export_destination,
+)
 
 EXPORTABLE_EXTENSIONS = MEDIA_EXTENSIONS | {
     ".db", ".sqlite", ".sqlite3", ".crypt12", ".crypt14", ".crypt15", ".json", ".html", ".htm"
 }
+
+
+def _copy_exclusive(src: Path, target: Path) -> None:
+    """Copy ``src`` to a *new* file: O_EXCL + O_NOFOLLOW closes the exists()/copy race and symlink swaps."""
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    fd = os.open(target, flags, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as out, src.open("rb") as inp:
+            shutil.copyfileobj(inp, out, length=1024 * 1024)
+    except BaseException:
+        target.unlink(missing_ok=True)
+        raise
+    st = src.stat()
+    os.utime(target, ns=(st.st_atime_ns, st.st_mtime_ns))  # preserve original modification time (forensic value)
+
+
+MANIFEST_FORMAT = "json-v2"
+_MANIFEST_KEYS = ("source", "destination", "source_sha256", "destination_sha256", "source_sha512", "destination_sha512", "verified")
+
+
+def canonical_manifest_bytes(results: list[dict[str, Any]], manifest_format: str = MANIFEST_FORMAT) -> bytes:
+    """Serialise export results unambiguously.
+
+    v2.0 joined fields with ``|`` and records with newlines, so a file name containing those characters
+    could forge or merge manifest lines. ``json-v2`` uses canonical JSON; ``legacy`` reproduces the v2.0 bytes
+    so previously issued certificates still verify.
+    """
+    if manifest_format == "legacy":
+        lines = [
+            f"{r.get('source','')}|{r.get('destination','')}|{r.get('source_sha256','')}|{r.get('destination_sha256','')}|{r.get('source_sha512','')}|{r.get('verified',False)}"
+            for r in results
+        ]
+        return "\n".join(lines).encode("utf-8")
+    rows = [{k: r.get(k, "") if k != "verified" else bool(r.get(k, False)) for k in _MANIFEST_KEYS} for r in results]
+    return json.dumps(rows, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+
+
+def verify_certificate(
+    certificate: dict[str, Any],
+    signing_key: str | bytes | None = None,
+    check_files: bool = True,
+) -> dict[str, Any]:
+    """Independently re-verify an export certificate: manifest digests, HMAC signature, and destination files."""
+    results = certificate.get("results")
+    if not isinstance(results, list):
+        raise ValueError("Certificate has no 'results' list")
+    fmt = certificate.get("manifest_format", "legacy")
+    if fmt not in ("legacy", MANIFEST_FORMAT):
+        raise ValueError(f"Unsupported manifest format: {fmt!r}")
+    manifest = canonical_manifest_bytes(results, fmt)
+    checks: dict[str, Any] = {
+        "manifest_sha256_matches": hmac.compare_digest(hashlib.sha256(manifest).hexdigest(), str(certificate.get("manifest_sha256", ""))),
+        "manifest_sha512_matches": hmac.compare_digest(hashlib.sha512(manifest).hexdigest(), str(certificate.get("manifest_sha512", ""))),
+    }
+    if certificate.get("cryptographically_signed"):
+        key = normalize_signing_key(signing_key)
+        if key is None:
+            checks["signature_valid"] = None
+            checks["signature_note"] = "Certificate is signed; supply the signing key to verify the HMAC"
+        else:
+            expected = hmac.new(key, manifest, hashlib.sha256).hexdigest()
+            checks["signature_valid"] = hmac.compare_digest(expected, str(certificate.get("signature", "")))
+    else:
+        checks["signature_valid"] = None
+        checks["signature_note"] = "Certificate is unsigned (checksum-only)"
+
+    file_results: list[dict[str, Any]] = []
+    if check_files:
+        for item in results:
+            if item.get("verified") is not True:
+                continue
+            dst = Path(str(item.get("destination", "")))
+            if not dst.is_file() or dst.is_symlink():
+                file_results.append({"destination": str(dst), "ok": False, "reason": "missing"})
+                continue
+            h = dual_checksum_file(dst)
+            ok = h["sha256"] == item.get("destination_sha256") and h["sha512"] == item.get("destination_sha512")
+            file_results.append({"destination": str(dst), "ok": ok, "reason": "match" if ok else "digest_mismatch"})
+    checks["files"] = file_results
+    checks["valid"] = (
+        checks["manifest_sha256_matches"]
+        and checks["manifest_sha512_matches"]
+        and checks["signature_valid"] is not False
+        and all(f["ok"] for f in file_results)
+    )
+    return checks
 
 
 def preview_recovery_operation(
@@ -37,11 +131,8 @@ def preview_recovery_operation(
 ) -> dict[str, Any]:
     """Preview a recovery export operation (checking eligibility, collisions, and byte totals) without writing files."""
     root = Path(source_root).expanduser().resolve()
-    dest = Path(destination).expanduser().resolve()
-    if dest == root or is_within(dest, root):
-        raise ValueError("Export destination must be outside the scanned source directory")
-    if has_symlink_in_chain(dest):
-        raise ValueError("Export destination cannot traverse symbolic links")
+    # NB: v2.0 resolved the path *before* the symlink test, which made the test a no-op.
+    dest = validate_export_destination(destination, root)
 
     items: list[dict[str, Any]] = []
     total_bytes = 0
@@ -110,11 +201,8 @@ def verified_export(
 ) -> dict[str, Any]:
     """Copy selected files to a separate directory and verify both SHA-256 and SHA-512 before and after copying."""
     root = Path(source_root).expanduser().resolve()
-    dest = Path(destination).expanduser().resolve()
-    if dest == root or is_within(dest, root):
-        raise ValueError("Export destination must be outside the scanned source directory")
-    if has_symlink_in_chain(dest):
-        raise ValueError("Export destination cannot traverse symbolic links")
+    # NB: v2.0 resolved the path *before* the symlink test, which made the test a no-op.
+    dest = validate_export_destination(destination, root)
 
     dest.mkdir(parents=True, exist_ok=True)
     results: list[dict[str, Any]] = []
@@ -166,7 +254,7 @@ def verified_export(
 
         try:
             before_hashes = dual_checksum_file(src)
-            shutil.copyfile(src, target)
+            _copy_exclusive(src, target)
             after_hashes = dual_checksum_file(target)
             ok = (
                 before_hashes["sha256"] == after_hashes["sha256"]
@@ -196,16 +284,12 @@ def verified_export(
     verified_count = sum(1 for x in results if x.get("verified") is True)
     failed_count = len(results) - verified_count
 
-    manifest_lines = [
-        f"{r.get('source','')}|{r.get('destination','')}|{r.get('source_sha256','')}|{r.get('destination_sha256','')}|{r.get('source_sha512','')}|{r.get('verified',False)}"
-        for r in results
-    ]
-    manifest_bytes = "\n".join(manifest_lines).encode("utf-8")
+    manifest_bytes = canonical_manifest_bytes(results)
     manifest_sha256 = hashlib.sha256(manifest_bytes).hexdigest()
     manifest_sha512 = hashlib.sha512(manifest_bytes).hexdigest()
 
-    if signing_key:
-        key_bytes = signing_key.encode("utf-8") if isinstance(signing_key, str) else signing_key
+    key_bytes = normalize_signing_key(signing_key)
+    if key_bytes:
         signature = hmac.new(key_bytes, manifest_bytes, hashlib.sha256).hexdigest()
         verification_mode = "cryptographically_signed_hmac_sha256"
     else:
@@ -220,6 +304,7 @@ def verified_export(
         "session_id": session_id,
         "timestamp": timestamp_utc,
         "verification_mode": verification_mode,
+        "manifest_format": MANIFEST_FORMAT,
         "cryptographically_signed": signature is not None,
         "signature": signature,
         "source_root": str(root),

@@ -6,6 +6,45 @@ let activeSession = null;
 const $ = (s) => document.querySelector(s);
 const $$ = (s) => [...document.querySelectorAll(s)];
 
+// Escape untrusted text (file names, senders, messages) before it is ever placed in markup.
+function esc(value) {
+  return String(value ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+
+// Every API call goes through here so session + CSRF headers are attached consistently.
+function apiFetch(url, options = {}) {
+  const headers = new Headers(options.headers || {});
+  if (typeof options.body === 'string' && !headers.has('Content-Type')) headers.set('Content-Type', 'application/json');
+  if (activeSession) {
+    headers.set('X-WRE-Token', activeSession.token);
+    headers.set('X-CSRF-Token', activeSession.csrf_token);
+  }
+  return fetch(url, { ...options, headers, credentials: 'same-origin', cache: 'no-store' });
+}
+
+// <a href> and <img src> cannot send headers; when a session is active fetch the bytes and use a blob URL.
+async function authedBlobUrl(url) {
+  const r = await apiFetch(url);
+  if (!r.ok) throw new Error(`Request failed (${r.status})`);
+  return URL.createObjectURL(await r.blob());
+}
+
+document.addEventListener('click', async (ev) => {
+  const link = ev.target.closest && ev.target.closest('a[href^="/api/"]');
+  if (!link || !activeSession) return;
+  ev.preventDefault();
+  try {
+    const blobUrl = await authedBlobUrl(link.getAttribute('href'));
+    const tmp = document.createElement('a');
+    tmp.href = blobUrl;
+    tmp.download = link.getAttribute('href').split('/').pop();
+    tmp.click();
+    setTimeout(() => URL.revokeObjectURL(blobUrl), 30000);
+  } catch (err) {
+    setMessage(err.message, true);
+  }
+});
+
 function setMessage(text, isError = false) {
   const msgEl = $('#message');
   if (msgEl) msgEl.textContent = text;
@@ -51,8 +90,10 @@ $('#themeToggle').addEventListener('click', () => {
 
 async function initStatus() {
   try {
-    const r = await fetch('/api/status');
+    const r = await apiFetch('/api/status');
     const d = await r.json();
+    if (d.auth_enforced && !activeSession) setMessage('Authentication is enforced: open Settings → Security and enter the access token to continue.', true);
+    if (d.auth_enforced && !activeSession) return;
     if (d.sample_snapshot_v1) samplePaths.v1 = d.sample_snapshot_v1;
     if (d.sample_snapshot_v2) samplePaths.v2 = d.sample_snapshot_v2;
     if (!$('#source').value) $('#source').value = samplePaths.v2;
@@ -84,14 +125,8 @@ $('#scanForm').addEventListener('submit', async (e) => {
   setMessage('Scanning accessible files…');
 
   try {
-    const headers = { 'Content-Type': 'application/json' };
-    if (activeSession) {
-      headers['X-WRE-Token'] = activeSession.token;
-      headers['X-CSRF-Token'] = activeSession.csrf_token;
-    }
-    const r = await fetch('/api/scan', {
+    const r = await apiFetch('/api/scan', {
       method: 'POST',
-      headers,
       body: JSON.stringify({ source: sourcePath, enable_ai: enableAi }),
     });
     const d = await r.json();
@@ -140,9 +175,9 @@ function renderCategoryBarChart(cats) {
   const bars = entries.map(([k, v], i) => {
     const w = Math.max(6, Math.round((v / maxVal) * 220));
     const y = 16 + i * 22;
-    return `<text x="6" y="${y + 11}" fill="#9fb3cd" font-size="11">${k}</text>` +
+    return `<text x="6" y="${y + 11}" fill="#9fb3cd" font-size="11">${esc(k)}</text>` +
            `<rect x="95" y="${y}" width="${w}" height="14" rx="4" fill="#3be2b0"/>` +
-           `<text x="${102 + w}" y="${y + 11}" fill="#eef5ff" font-size="11" font-weight="bold">${v}</text>`;
+           `<text x="${102 + w}" y="${y + 11}" fill="#eef5ff" font-size="11" font-weight="bold">${esc(v)}</text>`;
   }).join('');
   box.innerHTML = `<svg width="100%" height="195" viewBox="0 0 360 195">${bars}</svg>`;
 }
@@ -194,7 +229,7 @@ function renderWorkspaceAi(ai) {
 
 $('#runAiAnalysisBtn').addEventListener('click', async () => {
   try {
-    const r = await fetch('/api/ai/analyze', {
+    const r = await apiFetch('/api/ai/analyze', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ enabled: $('#enableAiToggle').checked }),
@@ -216,7 +251,7 @@ $('#previewExportBtn').addEventListener('click', async () => {
     return;
   }
   try {
-    const r = await fetch('/api/export/preview', {
+    const r = await apiFetch('/api/export/preview', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ paths, destination: dest }),
@@ -300,7 +335,7 @@ function renderChatMessagesTable(messages) {
 
 $('#chatSearchBtn').addEventListener('click', async () => {
   try {
-    const r = await fetch('/api/chat/search', {
+    const r = await apiFetch('/api/chat/search', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -321,7 +356,7 @@ $$('.chat-exp-btn').forEach((btn) => {
   btn.addEventListener('click', async () => {
     const fmt = btn.getAttribute('data-fmt');
     try {
-      const r = await fetch('/api/chat/export', {
+      const r = await apiFetch('/api/chat/export', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -343,7 +378,7 @@ $('#compareDbBtn').addEventListener('click', async () => {
   const out = $('#dbCompareOutput');
   out.textContent = 'Comparing SQLite databases…';
   try {
-    const r = await fetch('/api/chat/compare-db', {
+    const r = await apiFetch('/api/chat/compare-db', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ old_db: $('#oldDbPath').value, new_db: $('#newDbPath').value }),
@@ -489,7 +524,10 @@ async function showPreview(item) {
   const body = $('#previewBody');
   body.replaceChildren();
   box.hidden = false;
-  const url = '/api/preview?path=' + encodeURIComponent(item.path);
+  let url = '/api/preview?path=' + encodeURIComponent(item.path);
+  if (activeSession) {
+    try { url = await authedBlobUrl(url); } catch (err) { setMessage(err.message, true); return; }
+  }
   let el;
   if (item.mime.startsWith('image/')) {
     el = document.createElement('img');
@@ -538,9 +576,9 @@ function renderTimelineTab(report) {
     const bars = daily.map((d, idx) => {
       const w = Math.max(12, Math.round((d.count / maxC) * 240));
       const y = 14 + idx * 26;
-      return `<text x="8" y="${y + 13}" fill="#9fb3cd" font-size="11">${d.date}</text>` +
+      return `<text x="8" y="${y + 13}" fill="#9fb3cd" font-size="11">${esc(d.date)}</text>` +
              `<rect x="105" y="${y}" width="${w}" height="16" rx="4" fill="#6fb3ff"/>` +
-             `<text x="${112 + w}" y="${y + 13}" fill="#eef5ff" font-size="11">${d.count} msg(s)</text>`;
+             `<text x="${112 + w}" y="${y + 13}" fill="#eef5ff" font-size="11">${esc(d.count)} msg(s)</text>`;
     }).join('');
     chartBox.innerHTML = `<svg width="100%" height="${Math.max(80, daily.length * 30)}" viewBox="0 0 420 ${Math.max(80, daily.length * 30)}">${bars}</svg>`;
   }
@@ -586,7 +624,7 @@ $('#generateManifestBtn').addEventListener('click', async () => {
   const key = $('#manifestSigningKey').value.trim() || null;
   const box = $('#manifestOutputBox');
   try {
-    const r = await fetch('/api/evidence/manifest', {
+    const r = await apiFetch('/api/evidence/manifest', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ signing_key: key }),
@@ -629,7 +667,7 @@ function renderDuplicatesTab(dupAnalysis) {
 }
 
 async function loadSnapshots() {
-  const d = await fetch('/api/snapshots').then((r) => r.json());
+  const d = await apiFetch('/api/snapshots').then((r) => r.json());
   for (const id of ['old', 'new']) {
     const sel = $('#' + id);
     sel.replaceChildren();
@@ -647,7 +685,7 @@ $('#compare').addEventListener('click', async () => {
   const out = $('#comparison');
   out.textContent = 'Comparing snapshots…';
   try {
-    const r = await fetch('/api/compare', {
+    const r = await apiFetch('/api/compare', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ old: $('#old').value, new: $('#new').value }),
@@ -682,7 +720,7 @@ $('#export').addEventListener('click', async () => {
   setProgress(true, 'Copying files and verifying dual SHA-256 & SHA-512 checksums…');
   $('#exportmsg').textContent = 'Copying and verifying SHA-256/SHA-512…';
   try {
-    const r = await fetch('/api/export', {
+    const r = await apiFetch('/api/export', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ paths, destination: dest }),
@@ -724,7 +762,7 @@ function renderAdbStatus(adb) {
   if (!box || !adb) return;
   box.replaceChildren();
   const p1 = document.createElement('p');
-  p1.innerHTML = `<strong>ADB Available:</strong> ${adb.available ? 'Yes' : 'No'} | <strong>Platform:</strong> ${adb.platform || 'Unknown'} | <strong>Termux:</strong> ${adb.is_termux ? 'Yes' : 'No'}`;
+  p1.innerHTML = `<strong>ADB Available:</strong> ${adb.available ? 'Yes' : 'No'} | <strong>Platform:</strong> ${esc(adb.platform || 'Unknown')} | <strong>Termux:</strong> ${adb.is_termux ? 'Yes' : 'No'}`;
   const p2 = document.createElement('p');
   p2.textContent = adb.message || '';
   box.append(p1, p2);
@@ -768,7 +806,7 @@ function renderSecurityStatus(sec) {
 async function refreshAuditLog() {
   const tbody = $('#auditLogBody');
   if (!tbody) return;
-  const r = await fetch('/api/audit-log');
+  const r = await apiFetch('/api/audit-log');
   const d = await r.json();
   tbody.replaceChildren();
   (d.events || []).slice(0, 20).forEach((ev) => {
@@ -783,16 +821,22 @@ async function refreshAuditLog() {
 }
 
 $('#issueSessionBtn').addEventListener('click', async () => {
-  const r = await fetch('/api/auth/session', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ label: 'dashboard-operator' }) });
-  activeSession = await r.json();
-  setMessage(`Session token issued (expires at ${activeSession.expires_at}). CSRF protection active.`);
+  const headers = { 'Content-Type': 'application/json' };
+  const bootstrap = ($('#bootstrapToken') || {}).value;
+  if (bootstrap) headers['X-WRE-Bootstrap'] = bootstrap;
+  const r = await apiFetch('/api/auth/session', { method: 'POST', headers, body: JSON.stringify({ label: 'dashboard-operator' }) });
+  const d = await r.json();
+  if (!r.ok) { setMessage(d.detail || 'Session request denied', true); return; }
+  activeSession = d;
+  if ($('#bootstrapToken')) $('#bootstrapToken').value = '';
+  setMessage(`Session issued (expires at ${activeSession.expires_at}). CSRF protection active.`);
   await refreshAuditLog();
 });
 
 $('#refreshAdbBtn').addEventListener('click', initStatus);
 
 $('#lang').addEventListener('change', async (e) => {
-  const t = await fetch('/api/i18n/' + e.target.value).then((r) => r.json());
+  const t = await apiFetch('/api/i18n/' + e.target.value).then((r) => r.json());
   document.documentElement.setAttribute('dir', t.dir || 'ltr');
   $('#title').textContent = t.title;
   $('#subtitle').textContent = t.subtitle;

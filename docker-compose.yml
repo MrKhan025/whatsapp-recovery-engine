@@ -2,12 +2,16 @@ services:
   toolkit:
     build: .
     ports:
-      - "127.0.0.1:8000:8000"
+      - "127.0.0.1:8000:8000"   # never publish on 0.0.0.0 without a reverse proxy + TLS
     read_only: true
+    cap_drop: [ALL]
     security_opt:
       - no-new-privileges:true
     tmpfs:
       - /tmp
+    environment:
+      # Set your own token; otherwise one is generated and printed in `docker compose logs`.
+      WRE_ACCESS_TOKEN: "${WRE_ACCESS_TOKEN:-}"
     volumes:
       - ./reports:/home/appuser/.wte-reports
     restart: unless-stopped
