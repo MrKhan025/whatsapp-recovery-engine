@@ -34,7 +34,7 @@ if command -v termux-setup-storage >/dev/null 2>&1; then
 fi
 
 echo "[3/4] Installing Python dependencies (using prebuilt Termux wheels)..."
-pip install --extra-index-url https://termux-user-repository.github.io/pypi/ -r requirements-termux.txt
+pip install -r requirements-termux.txt
 
 echo "[4/4] Initializing sample data & starting dashboard at http://127.0.0.1:8000 ..."
 if [ -f "${REPO_ROOT}/main.py" ]; then

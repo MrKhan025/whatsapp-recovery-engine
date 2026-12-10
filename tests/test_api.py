@@ -12,7 +12,8 @@ from wtk.cli import main as cli_main
 from wtk.sample_bootstrap import ensure_sample_data
 
 
-client = TestClient(app)
+# The request guard only accepts loopback Host headers; TestClient defaults to "testserver".
+client = TestClient(app, base_url="http://localhost")
 
 
 class TestApiAndCliV2(unittest.TestCase):
@@ -21,7 +22,7 @@ class TestApiAndCliV2(unittest.TestCase):
         self.assertEqual(r.status_code, 200)
         body = r.json()
         self.assertEqual(body["status"], "ok")
-        self.assertEqual(body["version"], "2.0.0")
+        self.assertEqual(body["version"], "2.1.0")
 
         html = client.get("/")
         self.assertEqual(html.status_code, 200)
@@ -128,6 +129,45 @@ class TestApiAndCliV2(unittest.TestCase):
     def test_api_rejects_unauthorized_path_traversal(self) -> None:
         bad_preview = client.get("/api/preview", params={"path": "../../etc/passwd"})
         self.assertIn(bad_preview.status_code, (400, 403))
+
+    def test_guard_rejects_dns_rebinding_cross_site_and_form_posts(self) -> None:
+        self.assertEqual(client.get("/api/status", headers={"Host": "evil.example"}).status_code, 400)
+        self.assertEqual(
+            client.post("/api/scan", json={"source": "."}, headers={"Origin": "https://evil.example"}).status_code, 403
+        )
+        self.assertEqual(
+            client.post("/api/scan", content="source=.", headers={"Content-Type": "application/x-www-form-urlencoded"}).status_code,
+            415,
+        )
+
+    def test_security_headers_and_no_wildcard_cors(self) -> None:
+        r = client.get("/")
+        self.assertEqual(r.headers["x-frame-options"], "DENY")
+        self.assertIn("frame-ancestors 'none'", r.headers["content-security-policy"])
+        self.assertNotIn("access-control-allow-origin", r.headers)
+
+    def test_auth_policy_cannot_be_disabled_anonymously(self) -> None:
+        from wtk.security import SESSION_MANAGER
+
+        try:
+            on = client.post("/api/auth/policy", json={"enforce_auth": True})
+            self.assertEqual(on.status_code, 200)
+            sess = on.json()["session"]
+            hdrs = {"X-WRE-Token": sess["token"], "X-CSRF-Token": sess["csrf_token"]}
+            # every API route now needs a session...
+            self.assertEqual(client.get("/api/evidence").status_code, 401)
+            self.assertEqual(client.get("/api/evidence", headers=hdrs).status_code, 200)
+            # ...an anonymous caller can neither mint sessions nor relax the policy
+            self.assertEqual(client.post("/api/auth/session", json={}).status_code, 401)
+            self.assertEqual(client.post("/api/auth/policy", json={"enforce_auth": False}).status_code, 403)
+            # an authenticated one can
+            self.assertEqual(client.post("/api/auth/policy", json={"enforce_auth": False}, headers=hdrs).status_code, 200)
+        finally:
+            SESSION_MANAGER.enforce_auth = False
+
+    def test_decrypt_endpoint_rejects_key_given_as_file_path(self) -> None:
+        res = client.post("/api/backup/decrypt-key", json={"encrypted_path": "/nonexistent", "key": "/etc/passwd"})
+        self.assertEqual(res.status_code, 400)
 
     def test_cli_entrypoints(self) -> None:
         with tempfile.TemporaryDirectory() as td:

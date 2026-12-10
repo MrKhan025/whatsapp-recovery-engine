@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 import time
 from pathlib import Path
@@ -12,11 +13,11 @@ import uvicorn
 
 from .adb import get_android_guidance
 from .chat_analyzer import compare_chat_databases, inspect_chat_database, parse_chat_export
-from .engine import compare_snapshots, load_snapshot, preview_recovery_operation, verified_export
+from .engine import compare_snapshots, load_snapshot, preview_recovery_operation, verified_export, verify_certificate
 from .reports import generate_all_scan_reports, write_json, write_verification_certificate
 from .sample_bootstrap import ensure_sample_data
 from .scanner import scan_tree
-from .security import audit_dependencies
+from .security import audit_dependencies, generate_access_token, validate_bind_host
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -57,7 +58,13 @@ def main(argv: list[str] | None = None) -> int:
     ver.add_argument("files", nargs="+", help="Files to copy and verify")
 
     sub.add_parser("adb-check", help="Check connected ADB devices and Android guidance")
-    sub.add_parser("security-audit", help="Run local security and dependency posture check")
+    sa = sub.add_parser("security-audit", help="Run local security and dependency posture check")
+    sa.add_argument("--strict", action="store_true", help="Exit with status 1 if any finding is reported")
+
+    vc = sub.add_parser("verify-certificate", help="Re-verify a verification-certificate.json (digests, HMAC, files)")
+    vc.add_argument("certificate", help="Path to verification-certificate.json")
+    vc.add_argument("--key", default=None, help="HMAC signing key used when the certificate was issued")
+    vc.add_argument("--no-files", action="store_true", help="Skip re-hashing the exported files")
 
     init_s1 = sub.add_parser("init-sample", help="Generate synthetic zero-PII sample data in ./sample-data")
     init_s1.add_argument("--target", default=None, help="Optional target directory for sample snapshots")
@@ -68,6 +75,11 @@ def main(argv: list[str] | None = None) -> int:
     srv = sub.add_parser("serve", help="Start the local responsive web dashboard (default)")
     srv.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1)")
     srv.add_argument("--port", type=int, default=8000, help="Bind port (default: 8000)")
+    srv.add_argument(
+        "--allow-remote",
+        action="store_true",
+        help="Permit a non-loopback bind. Forces token authentication; an access token is printed at start-up.",
+    )
 
     args = parser.parse_args(args_list)
     default_sample_dir = Path(__file__).resolve().parent.parent / "sample-data"
@@ -125,17 +137,38 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.command == "security-audit":
-        print(json.dumps(audit_dependencies(), indent=2))
-        return 0
+        report = audit_dependencies()
+        print(json.dumps(report, indent=2))
+        return 1 if (args.strict and report["findings"]) else 0
+
+    if args.command == "verify-certificate":
+        cert = json.loads(Path(args.certificate).read_text(encoding="utf-8"))
+        outcome = verify_certificate(cert, signing_key=args.key, check_files=not args.no_files)
+        print(json.dumps(outcome, indent=2))
+        return 0 if outcome["valid"] else 1
 
     if args.command == "serve":
+        try:
+            bind_host = validate_bind_host(args.host, allow_remote=args.allow_remote)
+        except ValueError as exc:
+            parser.error(str(exc))
         ensure_sample_data(default_sample_dir)
+        os.environ["WRE_BIND_HOST"] = bind_host
+        token_line = ""
+        if args.allow_remote:
+            token = os.environ.get("WRE_ACCESS_TOKEN") or generate_access_token()
+            os.environ["WRE_ALLOW_REMOTE"] = "1"
+            os.environ["WRE_ACCESS_TOKEN"] = token
+            token_line = f"  Access token (send as X-WRE-Bootstrap): {token}\n"
         print("==========================================================")
-        print("  WhatsApp Recovery Engine v2.0 — Forensic Dashboard      ")
-        print(f"  URL: http://{args.host}:{args.port}                     ")
+        print("  WhatsApp Recovery Engine v2.1 — Forensic Dashboard      ")
+        print(f"  URL: http://{bind_host}:{args.port}")
+        if token_line:
+            print("  REMOTE MODE: authentication is enforced and cannot be disabled.")
+            print(token_line, end="")
         print("  Press Ctrl+C to stop the server.                        ")
         print("==========================================================")
-        uvicorn.run("wtk.api:app", host=args.host, port=args.port, reload=False)
+        uvicorn.run("wtk.api:app", host=bind_host, port=args.port, reload=False, server_header=False)
         return 0
 
     return 0

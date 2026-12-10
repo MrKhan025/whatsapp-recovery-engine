@@ -18,10 +18,13 @@ from __future__ import annotations
 import csv
 import hashlib
 import html
+import io
 import json
 import re
 import sqlite3
+import os
 import struct
+import textwrap
 from datetime import datetime, timezone
 from html.parser import HTMLParser
 from pathlib import Path
@@ -32,10 +35,13 @@ from reportlab.pdfgen import canvas
 
 from .security import (
     MAX_SAFE_PARSE_BYTES,
+    ensure_private_dir,
     open_sqlite_readonly,
+    sanitize_csv_cell,
     sanitize_search_query,
     sha256_file,
     validate_safe_path,
+    write_private_file,
 )
 
 SQLITE_MAGIC = b"SQLite format 3\x00"
@@ -942,32 +948,29 @@ def export_chat_records(
     filename_prefix: str = "chat-records-export",
 ) -> Path:
     """Export chat records to JSON, CSV, HTML, or PDF while preserving message IDs and original timestamps."""
-    out = Path(output_dir)
-    out.mkdir(parents=True, exist_ok=True)
+    out = ensure_private_dir(output_dir)
     fmt_clean = fmt.lower().strip().lstrip(".")
 
     if fmt_clean == "json":
         target = out / f"{filename_prefix}.json"
-        target.write_text(
+        write_private_file(
+            target,
             json.dumps({"count": len(messages), "messages": messages}, indent=2, ensure_ascii=False),
-            encoding="utf-8",
         )
         return target
 
     if fmt_clean == "csv":
         target = out / f"{filename_prefix}.csv"
-        with target.open("w", newline="", encoding="utf-8") as f:
-            writer = csv.DictWriter(f, fieldnames=["id", "timestamp", "raw_timestamp", "sender", "text", "sha256"])
-            writer.writeheader()
-            for m in messages:
-                writer.writerow({
-                    "id": m.get("id", ""),
-                    "timestamp": m.get("timestamp", ""),
-                    "raw_timestamp": m.get("raw_timestamp", ""),
-                    "sender": m.get("sender", ""),
-                    "text": m.get("text", ""),
-                    "sha256": m.get("sha256", ""),
-                })
+        buf = io.StringIO(newline="")
+        writer = csv.DictWriter(buf, fieldnames=["id", "timestamp", "raw_timestamp", "sender", "text", "sha256"])
+        writer.writeheader()
+        for m in messages:
+            # Message text / sender names are attacker-controlled: neutralise =,+,-,@ formula triggers.
+            writer.writerow({
+                key: sanitize_csv_cell(m.get(key, ""))
+                for key in ("id", "timestamp", "raw_timestamp", "sender", "text", "sha256")
+            })
+        write_private_file(target, buf.getvalue())
         return target
 
     if fmt_clean == "html":
@@ -989,7 +992,7 @@ def export_chat_records(
                 f"<td><code>{html.escape(str(m.get('sha256',''))[:24])}...</code></td></tr>"
             )
         rows_html.append("</tbody></table></body></html>")
-        target.write_text("\n".join(rows_html), encoding="utf-8")
+        write_private_file(target, "\n".join(rows_html))
         return target
 
     if fmt_clean == "pdf":
@@ -997,17 +1000,20 @@ def export_chat_records(
         pdf = canvas.Canvas(str(target), pagesize=A4)
         _, height = A4
         y = height - 45
-        pdf.setTitle("WhatsApp Recovery Engine v2.0 - Chat Export")
-        pdf.drawString(36, y, f"WHATSAPP RECOVERY ENGINE v2.0 - CHAT FORENSIC EXPORT ({len(messages)} records)")
+        pdf.setTitle("WhatsApp Recovery Engine - Chat Export")
+        pdf.drawString(36, y, f"WHATSAPP RECOVERY ENGINE - CHAT FORENSIC EXPORT ({len(messages)} records)")
         y -= 20
-        for m in messages[:200]:
+        # Every record is written (v2.0 silently dropped everything after the 200th and cut lines at 110 chars).
+        for m in messages:
             line = f"[{m.get('id','')}] {m.get('timestamp','')} | {m.get('sender','')}: {m.get('text','')}"
-            pdf.drawString(36, y, line[:110])
-            y -= 13
-            if y < 50:
-                pdf.showPage()
-                y = height - 45
+            for chunk in textwrap.wrap(" ".join(line.split()), width=105) or [""]:
+                if y < 50:
+                    pdf.showPage()
+                    y = height - 45
+                pdf.drawString(36, y, chunk)
+                y -= 13
         pdf.save()
+        os.chmod(target, 0o600)
         return target
 
     raise ValueError(f"Unsupported chat export format: {fmt}")

@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import os
 import platform
+import re
 import shutil
 import subprocess  # nosec
 from pathlib import Path
@@ -56,6 +57,11 @@ TERMUX_COMMANDS = {
     ),
 }
 
+# `adb devices` output is produced by whatever is plugged in / reachable over the network, so the
+# serial is untrusted. Reject anything that is not a plain token (notably a leading "-", which adb
+# would parse as an option).
+_SERIAL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:\[\]-]{0,63}$")
+
 _ALLOWED_PROPS = {
     "ro.product.manufacturer",
     "ro.build.version.release",
@@ -66,7 +72,7 @@ _ALLOWED_PROPS = {
 
 def _query_authorized_prop(adb_bin: str, serial: str, prop: str) -> str:
     """Query a single allow-listed read-only system property from an authorized ADB device."""
-    if prop not in _ALLOWED_PROPS:
+    if prop not in _ALLOWED_PROPS or not _SERIAL_RE.match(serial):
         return ""
     try:
         res = subprocess.run(  # nosec
@@ -192,6 +198,8 @@ def device_check() -> dict[str, Any]:
             if len(parts) >= 2:
                 serial = parts[0]
                 state = parts[1]
+                if not _SERIAL_RE.match(serial):
+                    continue
                 meta: dict[str, str] = {}
                 for token in parts[2:]:
                     if ":" in token:

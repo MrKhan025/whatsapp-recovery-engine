@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import os
+import tempfile
 import time
 from pathlib import Path
 from typing import Any
@@ -44,12 +46,18 @@ from .reports import (
 )
 from .sample_bootstrap import ensure_sample_data
 from .scanner import is_within, scan_tree
+from .media_engine import preview_disposition
 from .security import (
     AUDIT_LOG,
     SESSION_MANAGER,
     audit_dependencies,
+    ensure_private_dir,
+    generate_access_token,
+    parse_allowed_hosts,
     validate_safe_path,
 )
+from .verification import verify_certificate
+from .web_security import LocalGuardMiddleware
 
 app = FastAPI(
     title="WhatsApp Recovery Engine v2.0",
@@ -58,9 +66,37 @@ app = FastAPI(
 )
 
 BASE = Path(__file__).resolve().parent.parent
-SAMPLE_DATA_DIR = ensure_sample_data(BASE / "sample-data")
-REPORT_DIR = Path.home() / ".wte-reports"
-REPORT_DIR.mkdir(parents=True, exist_ok=True)
+
+
+def _writable_sample_dir() -> Path:
+    """Sample data lives next to the code when writable; read-only installs (Docker) fall back to a private dir."""
+    configured = os.environ.get("WRE_SAMPLE_DIR")
+    candidates = [Path(configured)] if configured else [BASE / "sample-data", Path.home() / ".wte-samples"]
+    for candidate in candidates:
+        try:
+            return ensure_sample_data(candidate)
+        except OSError:
+            continue
+    return ensure_sample_data(Path(tempfile.mkdtemp(prefix="wre-samples-")))
+
+
+SAMPLE_DATA_DIR = _writable_sample_dir()
+REPORT_DIR = ensure_private_dir(Path(os.environ.get("WRE_REPORT_DIR") or (Path.home() / ".wte-reports")))
+
+# --- request guard -------------------------------------------------------------------------------
+_ALLOW_REMOTE = os.environ.get("WRE_ALLOW_REMOTE") == "1"
+ACCESS_TOKEN: str | None = None
+if _ALLOW_REMOTE:
+    ACCESS_TOKEN = os.environ.get("WRE_ACCESS_TOKEN") or generate_access_token()
+    SESSION_MANAGER.configure_remote(ACCESS_TOKEN)
+ALLOWED_HOSTS = parse_allowed_hosts(os.environ.get("WRE_ALLOWED_HOSTS"), os.environ.get("WRE_BIND_HOST"))
+EXTRA_ORIGINS = {o.strip() for o in os.environ.get("WRE_ALLOWED_ORIGINS", "").split(",") if o.strip()}
+app.add_middleware(
+    LocalGuardMiddleware,
+    allowed_hosts=ALLOWED_HOSTS,
+    session_manager=SESSION_MANAGER,
+    extra_origins=EXTRA_ORIGINS,
+)
 
 LAST_REPORT: dict[str, Any] | None = None
 LAST_COMPARISON: dict[str, Any] | None = None
@@ -83,23 +119,11 @@ def _check_within_allowed(target: Path) -> bool:
     return any(is_within(target, r) for r in _allowed_roots())
 
 
-def _enforce_auth_if_enabled(
-    x_wre_token: str | None = None,
-    x_csrf_token: str | None = None,
-    require_csrf: bool = False,
-) -> None:
-    if not SESSION_MANAGER.verify_request(
-        token=x_wre_token,
-        csrf_token=x_csrf_token,
-        require_csrf=require_csrf,
-    ):
-        AUDIT_LOG.log("api_unauthorized_access", status="denied")
-        raise HTTPException(401, "Valid local session token required")
-
-
 @app.get("/api/status")
-def status() -> dict[str, Any]:
-    """Return service health, offline posture, ADB check, security posture, and active session metadata."""
+def status(x_wre_token: str | None = Header(default=None)) -> dict[str, Any]:
+    """Return service health and posture. Unauthenticated callers get a minimal answer when auth is enforced."""
+    if SESSION_MANAGER.enforce_auth and not SESSION_MANAGER.verify_request(token=x_wre_token):
+        return {"status": "ok", "version": __version__, "auth_enforced": True, "offline": True}
     ensure_sample_data(SAMPLE_DATA_DIR)
     return {
         "status": "ok",
@@ -111,30 +135,42 @@ def status() -> dict[str, Any]:
         "sample_snapshot_v2": str(SAMPLE_DATA_DIR / "snapshot_v2"),
         "security": audit_dependencies(BASE),
         "auth_enforced": SESSION_MANAGER.enforce_auth,
+        "remote_mode": SESSION_MANAGER.locked,
     }
 
 
 @app.post("/api/auth/session")
-def create_auth_session(payload: dict[str, Any] | None = None) -> dict[str, Any]:
-    """Create a local operator session token with TTL expiration and CSRF protection token."""
+def create_auth_session(
+    payload: dict[str, Any] | None = None,
+    x_wre_token: str | None = Header(default=None),
+    x_csrf_token: str | None = Header(default=None),
+    x_wre_bootstrap: str | None = Header(default=None),
+) -> dict[str, Any]:
+    """Create a local operator session. When enforcement is on this needs the bootstrap token or a live session."""
+    if not SESSION_MANAGER.authorize_session_creation(x_wre_token, x_csrf_token, x_wre_bootstrap):
+        AUDIT_LOG.log("auth_session_denied", status="denied")
+        raise HTTPException(401, "Valid access token or session required to create a session")
     body = payload or {}
     label = str(body.get("label", "local-operator"))
-    ttl = int(body.get("ttl_seconds", 3600))
-    session = SESSION_MANAGER.create_session(label=label, ttl_seconds=ttl)
-    AUDIT_LOG.log("auth_session_created", status="ok", details={"label": label, "ttl": ttl})
+    session = SESSION_MANAGER.create_session(label=label, ttl_seconds=body.get("ttl_seconds"))
+    AUDIT_LOG.log("auth_session_created", status="ok", details={"label": session["label"], "expires_at": session["expires_at"]})
     return session
 
 
 @app.post("/api/auth/policy")
-def set_auth_policy(payload: dict[str, Any]) -> dict[str, Any]:
-    """Enable or disable strict session token enforcement on API endpoints."""
+def set_auth_policy(
+    payload: dict[str, Any],
+    x_wre_token: str | None = Header(default=None),
+    x_csrf_token: str | None = Header(default=None),
+) -> dict[str, Any]:
+    """Enable (always allowed) or disable (needs a valid session; refused in remote mode) token enforcement."""
     enforce = bool(payload.get("enforce_auth", False))
-    SESSION_MANAGER.enforce_auth = enforce
-    AUDIT_LOG.log("auth_policy_updated", status="ok", details={"enforce_auth": enforce})
-    return {
-        "enforce_auth": SESSION_MANAGER.enforce_auth,
-        "default_session": SESSION_MANAGER.default_session if enforce else None,
-    }
+    if not SESSION_MANAGER.set_enforcement(enforce, x_wre_token, x_csrf_token):
+        AUDIT_LOG.log("auth_policy_change_denied", status="denied")
+        raise HTTPException(403, "Authentication enforcement can only be relaxed by an authenticated session, and never in remote mode")
+    AUDIT_LOG.log("auth_policy_updated", status="ok", details={"enforce_auth": SESSION_MANAGER.enforce_auth})
+    session = SESSION_MANAGER.create_session(label="policy-session") if enforce and SESSION_MANAGER.enforce_auth else None
+    return {"enforce_auth": SESSION_MANAGER.enforce_auth, "session": session}
 
 
 @app.get("/api/audit-log")
@@ -162,14 +198,9 @@ def security_audit() -> dict[str, Any]:
 
 
 @app.post("/api/scan")
-def scan(
-    payload: dict[str, Any],
-    x_wre_token: str | None = Header(default=None),
-    x_csrf_token: str | None = Header(default=None),
-) -> dict[str, Any]:
+def scan(payload: dict[str, Any]) -> dict[str, Any]:
     """Scan a user-authorized directory in read-only mode, register evidence, and generate forensic reports."""
     global LAST_REPORT
-    _enforce_auth_if_enabled(x_wre_token, x_csrf_token, require_csrf=True)
     ensure_sample_data(SAMPLE_DATA_DIR)
     source = payload.get("source")
     enable_ai = bool(payload.get("enable_ai", True))
@@ -258,13 +289,9 @@ def snapshots() -> dict[str, Any]:
 
 
 @app.post("/api/compare")
-def compare(
-    payload: dict[str, Any],
-    x_wre_token: str | None = Header(default=None),
-) -> dict[str, Any]:
+def compare(payload: dict[str, Any]) -> dict[str, Any]:
     """Compare two or more saved scan snapshots and write a backup comparison report."""
     global LAST_COMPARISON
-    _enforce_auth_if_enabled(x_wre_token)
     try:
         snapshot_paths = payload.get("snapshots")
         if isinstance(snapshot_paths, list) and len(snapshot_paths) >= 2:
@@ -281,10 +308,10 @@ def compare(
 
         old_raw = payload.get("old", "")
         new_raw = payload.get("new", "")
-        old = Path(old_raw).resolve()
-        new = Path(new_raw).resolve()
-        if not is_within(old, REPORT_DIR) or not is_within(new, REPORT_DIR):
-            raise ValueError("Choose snapshots created by this toolkit")
+        if not isinstance(old_raw, str) or not isinstance(new_raw, str):
+            raise ValueError("old and new snapshot paths are required")
+        old = validate_safe_path(old_raw, allowed_root=REPORT_DIR, must_exist=True)
+        new = validate_safe_path(new_raw, allowed_root=REPORT_DIR, must_exist=True)
         old_data = json.loads(old.read_text(encoding="utf-8"))
         new_data = json.loads(new.read_text(encoding="utf-8"))
         diff = compare_snapshots(old_data, new_data)
@@ -295,7 +322,7 @@ def compare(
         LAST_COMPARISON = diff
         AUDIT_LOG.log("snapshot_comparison", status="ok", details=diff["summary"])
         return diff
-    except (ValueError, OSError, json.JSONDecodeError, KeyError) as exc:
+    except (ValueError, OSError, json.JSONDecodeError, KeyError, RecursionError) as exc:
         raise HTTPException(400, str(exc)) from exc
 
 
@@ -315,12 +342,8 @@ def api_inspect_crypt(payload: dict[str, Any]) -> dict[str, Any]:
 
 
 @app.post("/api/backup/decrypt-key")
-def api_decrypt_with_key(
-    payload: dict[str, Any],
-    x_wre_token: str | None = Header(default=None),
-) -> dict[str, Any]:
+def api_decrypt_with_key(payload: dict[str, Any]) -> dict[str, Any]:
     """Decrypt a user-owned .crypt12/.crypt14/.crypt15 backup using a user-supplied key."""
-    _enforce_auth_if_enabled(x_wre_token)
     encrypted_path = payload.get("encrypted_path", "")
     key_input = payload.get("key", "")
     if not isinstance(encrypted_path, str) or not encrypted_path.strip() or not isinstance(key_input, str) or not key_input.strip():
@@ -330,7 +353,7 @@ def api_decrypt_with_key(
         if not _check_within_allowed(target):
             raise ValueError("Backup file must be inside the scanned directory or sample data")
         out_db = REPORT_DIR / f"decrypted-{target.stem}.db"
-        res = decrypt_backup_with_user_key(target, key_input.strip(), out_db)
+        res = decrypt_backup_with_user_key(target, key_input.strip(), out_db, allow_key_path=False)
         AUDIT_LOG.log("authorized_key_decryption", status="ok", details={"format": res["format"], "key": "[REDACTED]"})
         return res
     except (ValueError, RuntimeError, OSError) as exc:
@@ -436,7 +459,7 @@ def api_search_chat(payload: dict[str, Any]) -> dict[str, Any]:
 @app.post("/api/chat/export")
 def api_export_chat(payload: dict[str, Any]) -> dict[str, Any]:
     """Export searched or accessible chat messages to JSON, CSV, HTML, or PDF preserving IDs & timestamps."""
-    fmt = str(payload.get("format", "json")).lower()
+    fmt = str(payload.get("format", "json")).lower().strip().lstrip(".")
     try:
         messages = _collect_current_messages(payload.get("path"))
         filtered = search_chat_messages(
@@ -539,7 +562,8 @@ def preview(path: str) -> FileResponse:
     return FileResponse(
         candidate,
         media_type=MEDIA_MIME[suffix],
-        headers={"Content-Disposition": "inline", "X-Content-Type-Options": "nosniff"},
+        content_disposition_type=preview_disposition(MEDIA_MIME[suffix]),
+        headers={"Content-Security-Policy": "default-src 'none'; sandbox", "X-Content-Type-Options": "nosniff"},
     )
 
 
@@ -559,14 +583,9 @@ def api_export_preview(payload: dict[str, Any]) -> dict[str, Any]:
 
 
 @app.post("/api/export")
-def export(
-    payload: dict[str, Any],
-    x_wre_token: str | None = Header(default=None),
-    x_csrf_token: str | None = Header(default=None),
-) -> dict[str, Any]:
+def export(payload: dict[str, Any]) -> dict[str, Any]:
     """Export selected media files to a separate directory, verify SHA-256 and SHA-512 checksums, and issue a certificate."""
     global LAST_VERIFICATION
-    _enforce_auth_if_enabled(x_wre_token, x_csrf_token, require_csrf=True)
     if LAST_REPORT is None:
         raise HTTPException(400, "Run a scan first")
     paths = payload.get("paths")
@@ -588,6 +607,20 @@ def export(
             details={"verified_count": result["verified_count"], "certificate_id": result["certificate_id"]},
         )
         return result
+    except (ValueError, OSError) as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@app.post("/api/verify/certificate")
+def api_verify_certificate(payload: dict[str, Any]) -> dict[str, Any]:
+    """Independently re-verify an export certificate (manifest digests, optional HMAC key, destination files)."""
+    cert = payload.get("certificate")
+    if cert is None and LAST_VERIFICATION is not None:
+        cert = LAST_VERIFICATION
+    if not isinstance(cert, dict):
+        raise HTTPException(400, "Provide a 'certificate' object or run a verified export first")
+    try:
+        return verify_certificate(cert, signing_key=payload.get("signing_key"), check_files=bool(payload.get("check_files", True)))
     except (ValueError, OSError) as exc:
         raise HTTPException(400, str(exc)) from exc
 

@@ -2,6 +2,39 @@
 
 All notable changes to **WhatsApp Recovery Engine** are documented in this file.
 
+## [2.1.0] — 2026-12-09 (Security release)
+
+Full findings, CWE mapping and evidence: [`docs/SECURITY-AUDIT-2026-12.md`](docs/SECURITY-AUDIT-2026-12.md).
+
+### Security — dependencies
+- Removed the upper caps that made every patched release uninstallable (`cryptography<45`, `Pillow<12`, `reportlab<5`) and raised floors: `reportlab>=5.1.3`, `Pillow>=13.0.0`, `cryptography>=50.0.0`, `fastapi>=0.137.2`, `starlette>=1.3.1`, `uvicorn>=0.49.0`, `h11>=0.16.0`.
+- `cryptography`, `Pillow` and `pydantic` are now real runtime requirements (a plain `pip install -r requirements.txt` previously could not decrypt or thumbnail).
+- **Python 3.11+ is now required** (Pillow 13 dropped 3.10, which reached end-of-life in October 2026).
+
+### Security — code
+- **Authentication/CSRF:** CSRF check no longer skipped when the header is missing; `/api/auth/policy` and `/api/auth/session` are no longer an unauthenticated switch/mint; TTL clamped, sessions capped and stored as digests; enforcement now covers *every* `/api/*` route via a single middleware (v2.0 covered 3 of ~25).
+- **Network exposure:** Host allow-list (DNS rebinding), same-origin + `Sec-Fetch-Site` checks, JSON-only bodies, CSP / `X-Frame-Options` / `nosniff` headers. `serve` refuses non-loopback binds without `--allow-remote` (the documented gate did not exist), which forces token auth.
+- **CSV formula injection** neutralised in chat export and file inventory.
+- **SVG thumbnail markup injection** via file names fixed; Pillow restricted to JPEG/PNG/GIF/WEBP/BMP; decompression-bomb limits; collision-free thumbnail names.
+- **Decryptor:** bounded zlib inflation and input size, API can no longer name a file as "the key", output created `0600`.
+- **Exports:** destination symlink/system-path checks that actually work, exclusive `O_EXCL|O_NOFOLLOW` copy, mtime preserved, unambiguous `json-v2` manifest (legacy certificates still verify).
+- Reports, decrypted DBs, exports and thumbnails are owner-only; report directory is `0700`.
+- `EncryptedTempStore` now uses AES-256-GCM instead of a home-made HMAC/XOR stream cipher.
+- SQLite opened with `trusted_schema=OFF` (+ defensive mode on 3.12).
+- ADB device serials validated before being passed to `adb -s`.
+- CI: official checkout without persisted token, blocking `pip-audit`/Bandit, weekly schedule; Docker image runs read-only with a healthcheck and explicit remote opt-in.
+
+### Added
+- `python main.py verify-certificate <json> [--key KEY]` and `POST /api/verify/certificate`: independently re-verify manifest digests, HMAC signature and exported files.
+- `python main.py security-audit --strict`: offline installed-version floor check (non-zero exit on findings).
+- `python main.py serve --allow-remote` with printed bootstrap access token.
+- Chat PDF export now writes **every** record with wrapping (v2.0 silently truncated at 200 records / 110 chars).
+- 40 regression tests in `tests/test_security_hardening.py`.
+
+### Changed
+- Signing keys shorter than 16 bytes are rejected.
+- CSV exports prefix formula-like cells with `'`; the JSON export keeps the exact original text and SHA-256.
+
 ## [2.0.0] — 2025-02-26 (Branch: `feature/v2-advanced-recovery`)
 
 ### Added

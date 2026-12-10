@@ -4,8 +4,8 @@
 
 ### Professional Digital Forensics, Backup Intelligence, Media Recovery & Evidence Verification Platform
 
-[![Version](https://img.shields.io/badge/version-2.0.0-10b981?style=for-the-badge)](CHANGELOG.md)
-[![Python](https://img.shields.io/badge/python-3.10%2B-3b82f6?style=for-the-badge&logo=python&logoColor=white)](pyproject.toml)
+[![Version](https://img.shields.io/badge/version-2.1.0-10b981?style=for-the-badge)](CHANGELOG.md)
+[![Python](https://img.shields.io/badge/python-3.11%2B-3b82f6?style=for-the-badge&logo=python&logoColor=white)](pyproject.toml)
 [![FastAPI](https://img.shields.io/badge/FastAPI-0.110%2B-059669?style=for-the-badge&logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com/)
 [![Security](https://img.shields.io/badge/Offline--First-Read--Only%20Forensics-f59e0b?style=for-the-badge)](SECURITY.md)
 [![License: MIT](https://img.shields.io/badge/License-MIT-6366f1?style=for-the-badge)](LICENSE)
@@ -260,7 +260,7 @@ python3 main.py security-audit
 
 ## 5. macOS — Complete Step-by-Step Commands
 
-### Step 5.1: Install Python 3.10+, Git & ADB via Homebrew
+### Step 5.1: Install Python 3.11+, Git & ADB via Homebrew
 ```bash
 brew update
 brew install python@3.11 git android-platform-tools

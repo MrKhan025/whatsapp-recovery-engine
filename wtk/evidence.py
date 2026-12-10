@@ -19,7 +19,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from .security import dual_checksum_file, sha256_bytes, sha512_bytes, validate_safe_path
+from .security import dual_checksum_file, normalize_signing_key, sha256_bytes, sha512_bytes, validate_safe_path
 
 
 def _utc_now() -> str:
@@ -135,8 +135,8 @@ class EvidenceManager:
         manifest_sha256 = sha256_bytes(canonical_bytes)
         manifest_sha512 = sha512_bytes(canonical_bytes)
 
-        if signing_key:
-            key_bytes = signing_key.encode("utf-8") if isinstance(signing_key, str) else signing_key
+        key_bytes = normalize_signing_key(signing_key)
+        if key_bytes:
             signature = hmac.new(key_bytes, canonical_bytes, hashlib.sha256).hexdigest()
             verification_mode = "cryptographically_signed_hmac_sha256"
             key_fingerprint = sha256_bytes(key_bytes)[:16]

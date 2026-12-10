@@ -17,11 +17,22 @@ from __future__ import annotations
 import binascii
 import hashlib
 import hmac
+import os
 import zlib
 from pathlib import Path
 from typing import Any
 
-from .security import sha256_bytes, sha256_file, validate_safe_path
+from .security import (
+    bounded_zlib_decompress,
+    sha256_bytes,
+    sha256_file,
+    validate_safe_path,
+    write_private_file,
+)
+
+# AES-GCM needs the whole ciphertext in memory, so both ends are bounded (override with env, in MiB).
+MAX_ENCRYPTED_BYTES = int(os.environ.get("WRE_MAX_DECRYPT_MB", "512")) * 1024 * 1024
+MAX_DECOMPRESSED_BYTES = MAX_ENCRYPTED_BYTES * 2
 
 WA_KEY_FILE_SIZE = 158
 CRYPT15_HKDF_INFO = b"backup encryption"
@@ -73,11 +84,29 @@ def hkdf_sha256_derive(ikm: bytes, info: bytes = CRYPT15_HKDF_INFO, length: int 
     return okm[:length]
 
 
-def parse_user_key(key_input: str | bytes | Path) -> dict[str, Any]:
-    """Validate and extract a 32-byte key from a 64-char hex string, raw bytes, or 158-byte `key` file."""
-    if isinstance(key_input, Path) or (isinstance(key_input, str) and len(key_input) < 240 and Path(key_input).exists()):
+def _looks_like_existing_file(value: str) -> bool:
+    if len(value) >= 240 or "\x00" in value:
+        return False
+    try:
+        return Path(value).exists()
+    except (OSError, ValueError):
+        return False
+
+
+def parse_user_key(key_input: str | bytes | Path, allow_path: bool = True) -> dict[str, Any]:
+    """Validate and extract a 32-byte key from a 64-char hex string, raw bytes, or 158-byte `key` file.
+
+    ``allow_path=False`` (used by the web API) treats strings strictly as hex. Otherwise a request
+    body could name any readable file, turning the error message into a file-existence / file-size
+    oracle and letting a remote caller choose which local file is read as key material.
+    """
+    if allow_path and (isinstance(key_input, Path) or (isinstance(key_input, str) and _looks_like_existing_file(key_input))):
         key_path = validate_safe_path(key_input, must_exist=True, allow_symlinks=False)
+        if key_path.stat().st_size > 4096:
+            raise ValueError("Key file is unexpectedly large")
         raw = key_path.read_bytes()
+    elif isinstance(key_input, Path):
+        raise ValueError("Key file paths are not accepted here; provide the key as 64 hex characters")
     elif isinstance(key_input, str):
         cleaned = key_input.strip().replace(" ", "").replace(":", "")
         if len(cleaned) != 64:
@@ -215,19 +244,28 @@ def decrypt_backup_with_user_key(
     output_db_path: Path | str,
     iv_offset: int | None = None,
     payload_offset: int | None = None,
+    allow_key_path: bool = True,
+    max_output_bytes: int | None = None,
 ) -> dict[str, Any]:
     """Decrypt a user-owned `.crypt12`, `.crypt14`, or `.crypt15` backup using format-specific offsets & key derivation."""
-    src_path = validate_safe_path(encrypted_path, must_exist=True, allow_symlinks=False)
-    out_path = Path(output_db_path).expanduser().resolve()
+    src_path = validate_safe_path(
+        encrypted_path, must_exist=True, allow_symlinks=False, max_file_size=MAX_ENCRYPTED_BYTES
+    )
+    raw_out = Path(output_db_path).expanduser()
+    # Must be tested on the *unresolved* path: resolve() follows the link and would hide it.
+    if raw_out.is_symlink():
+        raise ValueError("Output database path cannot be a symbolic link")
+    out_path = raw_out.resolve()
     if src_path == out_path:
         raise ValueError("Output database path must differ from encrypted source path")
+    output_limit = max_output_bytes if max_output_bytes is not None else MAX_DECOMPRESSED_BYTES
 
     fmt = identify_crypt_format(src_path)
     spec = FORMAT_SPECS.get(fmt, FORMAT_SPECS["crypt14"])
     eff_iv_offset = iv_offset if iv_offset is not None else int(spec["iv_offset"])
     eff_payload_offset = payload_offset if payload_offset is not None else int(spec["payload_offset"])
 
-    key_info = parse_user_key(key_input)
+    key_info = parse_user_key(key_input, allow_path=allow_key_path)
     raw_data = src_path.read_bytes()
 
     if len(raw_data) < eff_payload_offset + 32:
@@ -267,15 +305,18 @@ def decrypt_backup_with_user_key(
         )
 
     try:
-        sqlite_bytes = zlib.decompress(plaintext_compressed)
+        sqlite_bytes = bounded_zlib_decompress(plaintext_compressed, output_limit)
     except zlib.error:
         sqlite_bytes = plaintext_compressed
+        if len(sqlite_bytes) > output_limit:
+            raise ValueError("Decrypted payload exceeds the safe size limit") from None
 
     if not sqlite_bytes.startswith(b"SQLite format 3\x00"):
         raise ValueError("Decrypted payload does not start with a valid SQLite3 header")
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_bytes(sqlite_bytes)
+    # Decrypted chat databases are the most sensitive artefact this tool produces: owner-only.
+    write_private_file(out_path, sqlite_bytes)
 
     return {
         "decrypted": True,
