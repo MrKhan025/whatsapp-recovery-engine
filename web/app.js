@@ -852,3 +852,204 @@ $('#lang').addEventListener('change', async (e) => {
 });
 
 initStatus();
+
+
+/* =========================================================================
+ * v3.0 Interactive Controls — Chronology, Reconstruction, Batch, ADB & Notes
+ * ========================================================================= */
+(function initV3Controls() {
+  let v3MediaPage = 1;
+  let v3TotalMediaPages = 1;
+
+  function v3Confirm(title, message) {
+    const modal = document.getElementById('v3ConfirmModal');
+    const titleEl = document.getElementById('v3ConfirmTitle');
+    const msgEl = document.getElementById('v3ConfirmMessage');
+    const okBtn = document.getElementById('v3ConfirmOk');
+    const cancelBtn = document.getElementById('v3ConfirmCancel');
+    if (!modal || !okBtn || !cancelBtn) return Promise.resolve(true);
+    titleEl.textContent = title;
+    msgEl.textContent = message;
+    modal.hidden = false;
+    return new Promise((resolve) => {
+      const cleanup = (val) => {
+        modal.hidden = true;
+        okBtn.onclick = null;
+        cancelBtn.onclick = null;
+        resolve(val);
+      };
+      okBtn.onclick = () => cleanup(true);
+      cancelBtn.onclick = () => cleanup(false);
+    });
+  }
+  window.wreConfirmAction = v3Confirm;
+
+  const deepBtn = document.getElementById('v3DeepBackupIntelBtn');
+  if (deepBtn) {
+    deepBtn.addEventListener('click', async () => {
+      const out = document.getElementById('v3ChronologyOut');
+      out.textContent = 'Running deep SQLite header/WAL/freelist/key_id analysis...';
+      try {
+        const st = await (await apiFetch('/api/status')).json();
+        const sd = st.sample_data_path || '';
+        const res = await apiFetch('/api/backups/analyze', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ paths: [sd + '/snapshot_v1/Databases/msgstore.db', sd + '/snapshot_v2/Databases/msgstore.db'] }),
+        });
+        out.textContent = JSON.stringify(await res.json(), null, 2);
+      } catch (err) { out.textContent = 'Error: ' + err.message; }
+    });
+  }
+
+  const chronoBtn = document.getElementById('v3LoadChronologyBtn');
+  if (chronoBtn) {
+    chronoBtn.addEventListener('click', async () => {
+      const out = document.getElementById('v3ChronologyOut');
+      out.textContent = 'Loading backup chronology & compatibility matrix...';
+      try {
+        const res = await apiFetch('/api/backup/chronology');
+        const data = await res.json();
+        out.textContent = JSON.stringify(data, null, 2);
+      } catch (err) {
+        out.textContent = 'Error: ' + err.message;
+      }
+    });
+  }
+
+  const reconBtn = document.getElementById('v3ReconstructChatsBtn');
+  if (reconBtn) {
+    reconBtn.addEventListener('click', async () => {
+      const out = document.getElementById('v3ChatReconstructOut');
+      out.textContent = 'Reconstructing conversation history across accessible backups...';
+      try {
+        const status = await (await apiFetch('/api/status')).json();
+        const sampleDir = status.sample_data_path || '';
+        const res = await apiFetch('/api/chat/reconstruct', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            db_paths: [
+              sampleDir + '/snapshot_v1/Databases/msgstore.db',
+              sampleDir + '/snapshot_v2/Databases/msgstore.db',
+            ],
+          }),
+        });
+        out.textContent = JSON.stringify(await res.json(), null, 2);
+      } catch (err) {
+        out.textContent = 'Error: ' + err.message;
+      }
+    });
+  }
+
+  const delBtn = document.getElementById('v3DeletedCandidatesBtn');
+  if (delBtn) {
+    delBtn.addEventListener('click', async () => {
+      const out = document.getElementById('v3ChatReconstructOut');
+      out.textContent = 'Analyzing deleted-record candidates (freelist, WAL, ID gaps, older backups)...';
+      try {
+        const status = await (await apiFetch('/api/status')).json();
+        const sampleDir = status.sample_data_path || '';
+        const res = await apiFetch('/api/chat/deleted-candidates', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            latest_db_path: sampleDir + '/snapshot_v2/Databases/msgstore.db',
+            older_db_paths: [sampleDir + '/snapshot_v1/Databases/msgstore.db'],
+          }),
+        });
+        out.textContent = JSON.stringify(await res.json(), null, 2);
+      } catch (err) {
+        out.textContent = 'Error: ' + err.message;
+      }
+    });
+  }
+
+  async function loadMediaBatch(page) {
+    const out = document.getElementById('v3MediaBatchOut');
+    const lbl = document.getElementById('v3MediaPageLabel');
+    if (!out) return;
+    out.textContent = 'Loading paginated media batch...';
+    try {
+      const res = await apiFetch('/api/media/batch', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ page, page_size: 25 }),
+      });
+      const data = await res.json();
+      v3MediaPage = data.page || 1;
+      v3TotalMediaPages = data.total_pages || 1;
+      if (lbl) lbl.textContent = `Page ${v3MediaPage} / ${v3TotalMediaPages}`;
+      out.textContent = JSON.stringify({
+        page: data.page,
+        total_pages: data.total_pages,
+        total_items: data.total_items,
+        corruption_taxonomy: data.corruption_taxonomy,
+        oversized_count: data.oversized_count,
+      }, null, 2);
+    } catch (err) {
+      out.textContent = 'Error: ' + err.message;
+    }
+  }
+
+  const batchBtn = document.getElementById('v3MediaBatchBtn');
+  const prevBtn = document.getElementById('v3MediaPrevBtn');
+  const nextBtn = document.getElementById('v3MediaNextBtn');
+  if (batchBtn) batchBtn.addEventListener('click', () => loadMediaBatch(1));
+  if (prevBtn) prevBtn.addEventListener('click', () => loadMediaBatch(Math.max(1, v3MediaPage - 1)));
+  if (nextBtn) nextBtn.addEventListener('click', () => loadMediaBatch(Math.min(v3TotalMediaPages, v3MediaPage + 1)));
+
+  const adbBtn = document.getElementById('v3AdbCompatBtn');
+  if (adbBtn) {
+    adbBtn.addEventListener('click', async () => {
+      const out = document.getElementById('v3AdbCompatOut');
+      out.textContent = 'Checking Android / Termux / ADB compatibility...';
+      try {
+        const res = await apiFetch('/api/adb/compatibility');
+        out.textContent = JSON.stringify(await res.json(), null, 2);
+      } catch (err) {
+        out.textContent = 'Error: ' + err.message;
+      }
+    });
+  }
+
+  const addNoteBtn = document.getElementById('v3AddNoteBtn');
+  if (addNoteBtn) {
+    addNoteBtn.addEventListener('click', async () => {
+      const noteEl = document.getElementById('v3NoteInput');
+      const opEl = document.getElementById('v3NoteOperator');
+      const out = document.getElementById('v3EventsOut');
+      if (!noteEl.value.trim()) {
+        out.textContent = 'Please enter a non-empty investigator note.';
+        return;
+      }
+      try {
+        const res = await apiFetch('/api/evidence/notes', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ note: noteEl.value.trim(), operator: opEl.value.trim() || 'local-investigator' }),
+        });
+        const data = await res.json();
+        noteEl.value = '';
+        out.textContent = JSON.stringify(data, null, 2);
+      } catch (err) {
+        out.textContent = 'Error: ' + err.message;
+      }
+    });
+  }
+
+  const searchEventsBtn = document.getElementById('v3SearchEventsBtn');
+  if (searchEventsBtn) {
+    searchEventsBtn.addEventListener('click', async () => {
+      const q = (document.getElementById('v3EventSearchInput')?.value || '').trim();
+      const out = document.getElementById('v3EventsOut');
+      out.textContent = 'Searching forensic event history...';
+      try {
+        const res = await apiFetch('/api/evidence/events?q=' + encodeURIComponent(q));
+        out.textContent = JSON.stringify(await res.json(), null, 2);
+      } catch (err) {
+        out.textContent = 'Error: ' + err.message;
+      }
+    });
+  }
+})();

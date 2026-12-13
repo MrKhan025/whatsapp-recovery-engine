@@ -349,3 +349,47 @@ td.hash {
 .u-margin-12px-0{margin:12px 0;}
 .u-display-block-margin-12px-0{display:block;margin:12px 0;}
 .u-block{display:block;margin-bottom:6px;}
+
+
+/* v3.0 Panels, Modal & Accessible Controls */
+.v3-panel { margin-top: 1rem; }
+.code-box {
+  background: rgba(15, 23, 42, 0.72);
+  border: 1px solid rgba(148, 163, 184, 0.25);
+  border-radius: 8px;
+  padding: 0.75rem;
+  max-height: 280px;
+  overflow: auto;
+  font-size: 0.82rem;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.danger-outline {
+  border: 1px solid #ef4444;
+  color: #fca5a5;
+  background: transparent;
+  padding: 0.45rem 0.8rem;
+  border-radius: 8px;
+  cursor: pointer;
+}
+.modal-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(2, 6, 23, 0.72);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 9999;
+}
+.modal-backdrop[hidden] { display: none; }
+.modal-card {
+  background: var(--card, #1e293b);
+  color: var(--text, #e2e8f0);
+  border: 1px solid rgba(148, 163, 184, 0.3);
+  border-radius: 12px;
+  padding: 1.25rem;
+  width: min(440px, 92vw);
+}
+.btn-row { display: flex; gap: 0.5rem; flex-wrap: wrap; align-items: center; }
+.form-row { display: flex; gap: 0.5rem; flex-wrap: wrap; }
+.form-row input { flex: 1 1 180px; }

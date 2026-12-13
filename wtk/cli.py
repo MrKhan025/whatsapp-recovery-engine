@@ -1,4 +1,4 @@
-"""Command-Line Interface (`wtk/cli.py`) for WhatsApp Recovery Engine v2.0."""
+"""Command-Line Interface (`wtk/cli.py`) for WhatsApp Recovery Engine v3.0."""
 
 from __future__ import annotations
 
@@ -11,13 +11,21 @@ from pathlib import Path
 
 import uvicorn
 
-from .adb import get_android_guidance
-from .chat_analyzer import compare_chat_databases, inspect_chat_database, parse_chat_export
+from .adb import generate_device_compatibility_report, get_android_guidance
+from .backup_analyzer import reconcile_message_ids
+from .backup_intel import analyze_backup_set
+from .custody import append_entry, verify_log
+from .chat_analyzer import (
+    compare_chat_databases,
+    inspect_chat_database,
+    parse_chat_export,
+    reconstruct_conversation_history,
+)
 from .engine import compare_snapshots, load_snapshot, preview_recovery_operation, verified_export, verify_certificate
-from .reports import generate_all_scan_reports, write_json, write_verification_certificate
+from .reports import generate_all_scan_reports, write_html_forensic_report, write_json, write_verification_certificate
 from .sample_bootstrap import ensure_sample_data
 from .scanner import scan_tree
-from .security import audit_dependencies, generate_access_token, validate_bind_host
+from .security import audit_dependencies, encrypt_export_bundle, generate_access_token, validate_bind_host
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -28,7 +36,7 @@ def main(argv: list[str] | None = None) -> int:
 
     parser = argparse.ArgumentParser(
         prog="python main.py",
-        description="WhatsApp Recovery Engine v2.0 — Professional Digital Forensics & Backup Recovery Platform",
+        description="WhatsApp Recovery Engine v3.0 — Professional Digital Forensics & Backup Recovery Platform",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -48,6 +56,12 @@ def main(argv: list[str] | None = None) -> int:
     db_cmp.add_argument("old_db", help="Older SQLite database path")
     db_cmp.add_argument("new_db", help="Newer SQLite database path")
 
+    rec = sub.add_parser("reconstruct-chats", help="Reconstruct unified conversation history across multiple SQLite backups")
+    rec.add_argument("db_paths", nargs="+", help="Chronologically ordered SQLite database paths (oldest to newest)")
+
+    rid = sub.add_parser("reconcile-ids", help="Reconcile numeric message IDs and detect sequence gaps across SQLite backups")
+    rid.add_argument("db_paths", nargs="+", help="One or more SQLite database paths")
+
     exp = sub.add_parser("parse-export", help="Parse a TXT, JSON, or HTML chat export")
     exp.add_argument("path", help="Path to chat export file")
 
@@ -57,9 +71,31 @@ def main(argv: list[str] | None = None) -> int:
     ver.add_argument("--preview", action="store_true", help="Preview operation without copying bytes")
     ver.add_argument("files", nargs="+", help="Files to copy and verify")
 
+    enc = sub.add_parser("encrypt-bundle", help="Encrypt a forensic export file/bundle with AES-256-GCM")
+    enc.add_argument("input_path", help="Path to input file/archive")
+    enc.add_argument("output_path", help="Path for encrypted .wre3enc output")
+    enc.add_argument("--passphrase", required=True, help="Encryption passphrase (minimum 12 characters)")
+
     sub.add_parser("adb-check", help="Check connected ADB devices and Android guidance")
+    sub.add_parser("device-compat", help="Generate Android/Termux/ADB device compatibility diagnostics")
     sa = sub.add_parser("security-audit", help="Run local security and dependency posture check")
     sa.add_argument("--strict", action="store_true", help="Exit with status 1 if any finding is reported")
+
+    ab = sub.add_parser("analyze-backups", help="Deep SQLite/WAL validation, freelist & key_id reconciliation")
+    ab.add_argument("paths", nargs="+", help="Backup / database files (user-owned copies)")
+    ab.add_argument("--out", default=None, help="Write JSON report to this file (owner-only 0600)")
+
+    ca = sub.add_parser("custody-add", help="Append an entry to a tamper-evident JSONL chain-of-custody log")
+    ca.add_argument("--log", required=True)
+    ca.add_argument("--action", required=True)
+    ca.add_argument("--actor", required=True)
+    ca.add_argument("--evidence", default=None, help="Optional evidence file to hash (SHA-256 recorded, never content)")
+    ca.add_argument("--key", default=None, help="Optional HMAC key (>=16 bytes)")
+
+    cv = sub.add_parser("custody-verify", help="Verify a tamper-evident JSONL chain-of-custody log")
+    cv.add_argument("--log", required=True)
+    cv.add_argument("--key", default=None)
+    cv.add_argument("--head", default=None, help="Externally recorded head hash to detect tail truncation")
 
     vc = sub.add_parser("verify-certificate", help="Re-verify a verification-certificate.json (digests, HMAC, files)")
     vc.add_argument("certificate", help="Path to verification-certificate.json")
@@ -100,6 +136,8 @@ def main(argv: list[str] | None = None) -> int:
         stamp = time.strftime("%Y%m%d-%H%M%S")
         snap_path = write_json(report, out, f"scan-{stamp}.json")
         generated = generate_all_scan_reports(report, out)
+        html_path = write_html_forensic_report(report, out / "forensic-report.html")
+        generated["html"] = html_path
         print(f"Snapshot: {snap_path}")
         for k, v in generated.items():
             print(f"Report [{k}]: {v}")
@@ -119,6 +157,14 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(compare_chat_databases(Path(args.old_db), Path(args.new_db)), indent=2))
         return 0
 
+    if args.command == "reconstruct-chats":
+        print(json.dumps(reconstruct_conversation_history([Path(p) for p in args.db_paths]), indent=2))
+        return 0
+
+    if args.command == "reconcile-ids":
+        print(json.dumps(reconcile_message_ids([Path(p) for p in args.db_paths]), indent=2))
+        return 0
+
     if args.command == "parse-export":
         print(json.dumps(parse_chat_export(Path(args.path)), indent=2))
         return 0
@@ -132,14 +178,43 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps({**res, "certificates": {k: str(v) for k, v in certs.items()}}, indent=2))
         return 0
 
+    if args.command == "encrypt-bundle":
+        print(json.dumps(encrypt_export_bundle(args.input_path, args.output_path, args.passphrase), indent=2))
+        return 0
+
     if args.command == "adb-check":
         print(json.dumps(get_android_guidance(), indent=2))
+        return 0
+
+    if args.command == "device-compat":
+        print(json.dumps(generate_device_compatibility_report(), indent=2))
         return 0
 
     if args.command == "security-audit":
         report = audit_dependencies()
         print(json.dumps(report, indent=2))
         return 1 if (args.strict and report["findings"]) else 0
+
+    if args.command == "analyze-backups":
+        report = analyze_backup_set([Path(x) for x in args.paths])
+        text = json.dumps(report, indent=2, ensure_ascii=False)
+        if args.out:
+            from .security import write_private_file
+            write_private_file(args.out, text)
+            print(f"Report written to {args.out} (overall_status: {report['overall_status']})")
+        else:
+            print(text)
+        return 0 if report["overall_status"] == "all_validated" else 2
+
+    if args.command == "custody-add":
+        entry = append_entry(args.log, args.action, args.actor, evidence_file=args.evidence, signing_key=args.key)
+        print(json.dumps({"seq": entry["seq"], "entry_hash": entry["entry_hash"]}, indent=2))
+        return 0
+
+    if args.command == "custody-verify":
+        outcome = verify_log(args.log, signing_key=args.key, expected_head=args.head)
+        print(json.dumps(outcome, indent=2))
+        return 0 if outcome["valid"] else 1
 
     if args.command == "verify-certificate":
         cert = json.loads(Path(args.certificate).read_text(encoding="utf-8"))
@@ -161,7 +236,7 @@ def main(argv: list[str] | None = None) -> int:
             os.environ["WRE_ACCESS_TOKEN"] = token
             token_line = f"  Access token (send as X-WRE-Bootstrap): {token}\n"
         print("==========================================================")
-        print("  WhatsApp Recovery Engine v2.1 — Forensic Dashboard      ")
+        print("  WhatsApp Recovery Engine v3.0 — Forensic Dashboard      ")
         print(f"  URL: http://{bind_host}:{args.port}")
         if token_line:
             print("  REMOTE MODE: authentication is enforced and cannot be disabled.")

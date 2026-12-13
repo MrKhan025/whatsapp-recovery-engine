@@ -795,3 +795,154 @@ def audit_dependencies(repo_root: Path | str | None = None) -> dict[str, Any]:
         "dependencies": dependencies,
         "findings": findings,
     }
+
+
+# ---------------------------------------------------------------------------
+# v3.0 Safe Archive Extraction & Optional Encrypted Export Bundles
+# ---------------------------------------------------------------------------
+
+import zipfile  # noqa: E402
+
+MAX_ARCHIVE_FILES = 2000
+MAX_ARCHIVE_TOTAL_BYTES = 256 * 1024 * 1024  # 256 MiB
+MAX_ARCHIVE_COMPRESSION_RATIO = 100.0
+ENCRYPTED_BUNDLE_MAGIC = b"WRE3ENC\x01"
+PBKDF2_ITERATIONS = 200_000
+
+
+def safe_extract_zip(
+    zip_path: Path | str,
+    dest_dir: Path | str,
+    *,
+    max_files: int = MAX_ARCHIVE_FILES,
+    max_total_bytes: int = MAX_ARCHIVE_TOTAL_BYTES,
+    max_ratio: float = MAX_ARCHIVE_COMPRESSION_RATIO,
+) -> dict[str, Any]:
+    """Safely extract a ZIP archive with Zip-Slip, symlink, file-count, and zip-bomb protections."""
+    src = validate_safe_path(zip_path, must_exist=True, allow_symlinks=False, reject_traversal_tokens=False)
+    dest = validate_safe_path(dest_dir, must_exist=False, allow_symlinks=False, reject_traversal_tokens=False)
+    dest.mkdir(parents=True, exist_ok=True)
+    dest_resolved = dest.resolve()
+
+    extracted: list[str] = []
+    skipped: list[dict[str, str]] = []
+    total_bytes = 0
+
+    with zipfile.ZipFile(src, "r") as zf:
+        infos = zf.infolist()
+        if len(infos) > max_files:
+            raise ValueError(f"Archive contains {len(infos)} entries, exceeding safe limit ({max_files}).")
+
+        for info in infos:
+            name = info.filename
+            if name.startswith("/") or name.startswith("\\") or ".." in Path(name).parts:
+                raise ValueError(f"Unsafe archive member path (Zip-Slip rejected): {name}")
+
+            # Reject symlinks encoded in Unix external_attr (0o120000)
+            unix_mode = (info.external_attr >> 16) & 0o170000
+            if unix_mode == 0o120000:
+                skipped.append({"member": name, "reason": "symlink_rejected"})
+                continue
+
+            if info.is_dir():
+                target_dir = (dest_resolved / name).resolve()
+                if not is_within(target_dir, dest_resolved):
+                    raise ValueError(f"Unsafe directory path outside destination: {name}")
+                target_dir.mkdir(parents=True, exist_ok=True)
+                continue
+
+            if info.compress_size > 0 and (info.file_size / info.compress_size) > max_ratio:
+                raise ValueError(
+                    f"Archive member '{name}' exceeds safe compression ratio ({max_ratio}:1); possible zip bomb."
+                )
+
+            target_file = (dest_resolved / name).resolve()
+            if not is_within(target_file, dest_resolved):
+                raise ValueError(f"Archive member escapes destination directory: {name}")
+
+            target_file.parent.mkdir(parents=True, exist_ok=True)
+            written_member = 0
+            chunks: list[bytes] = []
+            with zf.open(info, "r") as member_fh:
+                while True:
+                    chunk = member_fh.read(65536)
+                    if not chunk:
+                        break
+                    written_member += len(chunk)
+                    total_bytes += len(chunk)
+                    if total_bytes > max_total_bytes:
+                        raise ValueError(
+                            f"Archive uncompressed size exceeds safe limit ({max_total_bytes} bytes)."
+                        )
+                    chunks.append(chunk)
+
+            write_private_file(target_file, b"".join(chunks), exclusive=True)
+            extracted.append(str(target_file))
+
+    return {
+        "source": str(src),
+        "destination": str(dest_resolved),
+        "extracted_count": len(extracted),
+        "skipped_count": len(skipped),
+        "total_bytes": total_bytes,
+        "extracted_files": extracted,
+        "skipped": skipped,
+    }
+
+
+def encrypt_export_bundle(
+    input_path: Path | str,
+    output_path: Path | str,
+    passphrase: str,
+) -> dict[str, Any]:
+    """Encrypt an export file/bundle using PBKDF2-HMAC-SHA256 + AES-256-GCM (owner-only output)."""
+    if not passphrase or len(passphrase) < 12:
+        raise ValueError("Passphrase must be at least 12 characters for encrypted export bundles.")
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+    src = validate_safe_path(input_path, must_exist=True, allow_symlinks=False, reject_traversal_tokens=False)
+    dst = validate_safe_path(output_path, must_exist=False, allow_symlinks=False, reject_traversal_tokens=False)
+    plaintext = src.read_bytes()
+    salt = secrets.token_bytes(16)
+    nonce = secrets.token_bytes(12)
+    key = hashlib.pbkdf2_hmac("sha256", passphrase.encode("utf-8"), salt, PBKDF2_ITERATIONS, dklen=32)
+    aad = ENCRYPTED_BUNDLE_MAGIC + salt + nonce
+    ciphertext = AESGCM(key).encrypt(nonce, plaintext, aad)
+    blob = aad + ciphertext
+    write_private_file(dst, blob, exclusive=False)
+    return {
+        "encrypted_path": str(dst),
+        "cipher": "AES-256-GCM",
+        "kdf": f"PBKDF2-HMAC-SHA256 ({PBKDF2_ITERATIONS} iterations)",
+        "plaintext_sha256": sha256_bytes(plaintext),
+        "ciphertext_sha256": sha256_bytes(blob),
+        "size": len(blob),
+    }
+
+
+def decrypt_export_bundle(
+    encrypted_path: Path | str,
+    output_path: Path | str,
+    passphrase: str,
+) -> dict[str, Any]:
+    """Decrypt a WRE3ENC AES-256-GCM export bundle and verify authentication tag."""
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+    src = validate_safe_path(encrypted_path, must_exist=True, allow_symlinks=False, reject_traversal_tokens=False)
+    dst = validate_safe_path(output_path, must_exist=False, allow_symlinks=False, reject_traversal_tokens=False)
+    blob = src.read_bytes()
+    header_len = len(ENCRYPTED_BUNDLE_MAGIC) + 16 + 12
+    if len(blob) < header_len + 16 or not blob.startswith(ENCRYPTED_BUNDLE_MAGIC):
+        raise ValueError("Invalid encrypted bundle header.")
+    salt = blob[len(ENCRYPTED_BUNDLE_MAGIC):len(ENCRYPTED_BUNDLE_MAGIC) + 16]
+    nonce = blob[len(ENCRYPTED_BUNDLE_MAGIC) + 16:header_len]
+    aad = blob[:header_len]
+    ciphertext = blob[header_len:]
+    key = hashlib.pbkdf2_hmac("sha256", passphrase.encode("utf-8"), salt, PBKDF2_ITERATIONS, dklen=32)
+    plaintext = AESGCM(key).decrypt(nonce, ciphertext, aad)
+    write_private_file(dst, plaintext, exclusive=False)
+    return {
+        "decrypted_path": str(dst),
+        "plaintext_sha256": sha256_bytes(plaintext),
+        "size": len(plaintext),
+    }

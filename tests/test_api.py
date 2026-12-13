@@ -22,7 +22,7 @@ class TestApiAndCliV2(unittest.TestCase):
         self.assertEqual(r.status_code, 200)
         body = r.json()
         self.assertEqual(body["status"], "ok")
-        self.assertEqual(body["version"], "2.1.0")
+        self.assertEqual(body["version"], "3.0.0")
 
         html = client.get("/")
         self.assertEqual(html.status_code, 200)

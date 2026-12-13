@@ -280,3 +280,121 @@ def get_android_guidance() -> dict[str, Any]:
         ],
         "termux_commands": TERMUX_COMMANDS,
     }
+
+
+# ---------------------------------------------------------------------------
+# v3.0 Device Compatibility Diagnostics & Interrupted-Transfer Recovery Planner
+# ---------------------------------------------------------------------------
+
+
+def generate_device_compatibility_report(device_info: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Build an honest Android/Termux/ADB compatibility report respecting Scoped Storage & device auth."""
+    info = device_info if device_info is not None else device_check()
+    devices = info.get("devices", [])
+    report_devices: list[dict[str, Any]] = []
+
+    for dev in devices:
+        state = str(dev.get("state", "unknown"))
+        api_raw = str(dev.get("api_level", "")).strip()
+        api_int = int(api_raw) if api_raw.isdigit() else None
+        scoped_storage = bool(api_int is not None and api_int >= 30)
+        wireless_pairing_supported = bool(api_int is not None and api_int >= 30)
+
+        if state != "device":
+            readiness = "blocked_unauthorized_or_offline"
+            guidance = "Unlock device, enable USB Debugging, and tap 'Allow' on the RSA authorization dialog."
+        elif scoped_storage:
+            readiness = "authorized_scoped_storage_active"
+            guidance = (
+                "Android 11+ Scoped Storage is active: WhatsApp backups reside under "
+                "/sdcard/Android/media/com.whatsapp/WhatsApp/ and com.whatsapp.w4b/WhatsApp Business/."
+            )
+        else:
+            readiness = "authorized_legacy_storage"
+            guidance = "Legacy shared storage paths (/sdcard/WhatsApp/) are accessible when authorized."
+
+        report_devices.append({
+            "serial": dev.get("serial"),
+            "model": dev.get("model"),
+            "android_version": dev.get("android_version"),
+            "api_level": api_int,
+            "state": state,
+            "scoped_storage_enforced": scoped_storage,
+            "wireless_adb_pairing_supported": wireless_pairing_supported,
+            "whatsapp_folders_detected": dev.get("whatsapp_folders", []),
+            "readiness": readiness,
+            "guidance": guidance,
+        })
+
+    return {
+        "adb_installed": bool(info.get("adb_installed")),
+        "device_count": len(report_devices),
+        "devices": report_devices,
+        "local_whatsapp_folders": discover_local_whatsapp_folders(),
+        "security_boundary_notice": (
+            "WhatsApp Recovery Engine strictly respects Android Scoped Storage, USB Debugging authorization, "
+            "screen locks, and application sandboxes. No bypasses or unauthorized access methods are used."
+        ),
+    }
+
+
+def plan_resumable_transfer(
+    source_entries: list[dict[str, Any]],
+    dest_dir: Path | str,
+) -> dict[str, Any]:
+    """Compare a source file inventory against a destination folder to safely resume interrupted transfers."""
+    dst_root = Path(dest_dir)
+    already_verified: list[dict[str, Any]] = []
+    missing_files: list[dict[str, Any]] = []
+    partial_or_corrupted: list[dict[str, Any]] = []
+
+    for entry in source_entries:
+        rel = str(entry.get("relative_path") or entry.get("name") or "").lstrip("/\\")
+        if not rel or ".." in Path(rel).parts:
+            continue
+        expected_size = int(entry.get("size", 0))
+        expected_sha = str(entry.get("sha256") or "")
+        dst_file = dst_root / rel
+
+        if not dst_file.exists() or not dst_file.is_file() or dst_file.is_symlink():
+            missing_files.append({
+                "relative_path": rel,
+                "expected_size": expected_size,
+                "reason": "missing_in_destination",
+            })
+            continue
+
+        actual_size = dst_file.stat().st_size
+        if actual_size != expected_size:
+            partial_or_corrupted.append({
+                "relative_path": rel,
+                "expected_size": expected_size,
+                "actual_size": actual_size,
+                "reason": "size_mismatch_interrupted_transfer",
+            })
+            continue
+
+        if expected_sha:
+            actual_sha = dual_checksum_file(dst_file)["sha256"]
+            if actual_sha != expected_sha:
+                partial_or_corrupted.append({
+                    "relative_path": rel,
+                    "expected_sha256": expected_sha,
+                    "actual_sha256": actual_sha,
+                    "reason": "checksum_mismatch_retransfer_required",
+                })
+                continue
+
+        already_verified.append({"relative_path": rel, "size": actual_size})
+
+    total = len(already_verified) + len(missing_files) + len(partial_or_corrupted)
+    return {
+        "destination": str(dst_root),
+        "total_expected": total,
+        "already_verified_count": len(already_verified),
+        "missing_count": len(missing_files),
+        "partial_or_corrupted_count": len(partial_or_corrupted),
+        "transfer_complete": (len(missing_files) == 0 and len(partial_or_corrupted) == 0 and total > 0),
+        "missing_files": missing_files,
+        "partial_or_corrupted": partial_or_corrupted,
+    }

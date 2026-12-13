@@ -1,4 +1,4 @@
-"""FastAPI Backend (`wtk/api.py`) for WhatsApp Recovery Engine v2.0."""
+"""FastAPI Backend (`wtk/api.py`) for WhatsApp Recovery Engine v3.0."""
 
 from __future__ import annotations
 
@@ -14,9 +14,14 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
 from . import __version__
-from .adb import device_check, get_android_guidance
+from .adb import device_check, generate_device_compatibility_report, get_android_guidance, plan_resumable_transfer
+from .backup_intel import analyze_backup_set
+from .backup_analyzer import analyze_backup_chronology, generate_backup_compatibility_report, reconcile_message_ids
 from .chat_analyzer import (
+    analyze_deleted_candidates,
     compare_chat_databases,
+    generate_missing_records_report,
+    reconstruct_conversation_history,
     export_chat_records,
     inspect_chat_database,
     link_chat_media,
@@ -36,11 +41,12 @@ from .estimator import estimate_recovery_readiness
 from .evidence import EVIDENCE_LEDGER
 from .forensic_ai import generate_forensic_findings, summarize_conversation
 from .i18n import get_text
-from .media_engine import MEDIA_MIME, filter_media_entries, generate_media_thumbnail
+from .media_engine import MEDIA_MIME, batch_process_media, filter_media_entries, generate_media_thumbnail, inspect_media_metadata
 from .reports import (
     generate_all_scan_reports,
     write_backup_comparison_report,
     write_forensic_bundle,
+    write_html_forensic_report,
     write_json,
     write_verification_certificate,
 )
@@ -51,6 +57,7 @@ from .security import (
     AUDIT_LOG,
     SESSION_MANAGER,
     audit_dependencies,
+    encrypt_export_bundle,
     ensure_private_dir,
     generate_access_token,
     parse_allowed_hosts,
@@ -60,7 +67,7 @@ from .verification import verify_certificate
 from .web_security import LocalGuardMiddleware
 
 app = FastAPI(
-    title="WhatsApp Recovery Engine v2.0",
+    title="WhatsApp Recovery Engine v3.0",
     version=__version__,
     description="Professional Digital Forensics & Backup Recovery Platform.",
 )
@@ -91,11 +98,13 @@ if _ALLOW_REMOTE:
     SESSION_MANAGER.configure_remote(ACCESS_TOKEN)
 ALLOWED_HOSTS = parse_allowed_hosts(os.environ.get("WRE_ALLOWED_HOSTS"), os.environ.get("WRE_BIND_HOST"))
 EXTRA_ORIGINS = {o.strip() for o in os.environ.get("WRE_ALLOWED_ORIGINS", "").split(",") if o.strip()}
+RATE_LIMIT_PER_MIN = int(os.environ.get("WRE_RATE_LIMIT_PER_MIN", "240"))
 app.add_middleware(
     LocalGuardMiddleware,
     allowed_hosts=ALLOWED_HOSTS,
     session_manager=SESSION_MANAGER,
     extra_origins=EXTRA_ORIGINS,
+    rate_limit_per_minute=RATE_LIMIT_PER_MIN,
 )
 
 LAST_REPORT: dict[str, Any] | None = None
@@ -699,6 +708,7 @@ def download_report(kind: str) -> FileResponse:
     """Download generated forensic reports and exports."""
     file_map = {
         "pdf": "recovery-report.pdf",
+        "html": "forensic-report.html",
         "json": "recovery-scan.json",
         "csv": "file-inventory.csv",
         "media": "media-recovery-report.json",
@@ -715,7 +725,10 @@ def download_report(kind: str) -> FileResponse:
     }
     if kind not in file_map:
         raise HTTPException(404, "Unknown report type")
+    if kind == "html" and LAST_REPORT is not None:
+        write_html_forensic_report(LAST_REPORT, REPORT_DIR / "forensic-report.html", evidence_state=EVIDENCE_LEDGER.list_state(), comparison=LAST_COMPARISON)
     if kind == "bundle" and LAST_REPORT is not None:
+        write_html_forensic_report(LAST_REPORT, REPORT_DIR / "forensic-report.html", evidence_state=EVIDENCE_LEDGER.list_state(), comparison=LAST_COMPARISON)
         write_forensic_bundle(REPORT_DIR)
     path = REPORT_DIR / file_map[kind]
     if not path.exists():
@@ -726,4 +739,195 @@ def download_report(kind: str) -> FileResponse:
     return FileResponse(path, filename=path.name)
 
 
+# ---------------------------------------------------------------------------
+def _validate_allowed_file(raw_path: str) -> Path:
+    try:
+        safe = validate_safe_path(raw_path, must_exist=True, allow_symlinks=False)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    if not _check_within_allowed(safe):
+        raise HTTPException(403, "Path is outside the allowed scan or sample directories")
+    return safe
+
+# v3.0 Endpoints — Backup Intelligence, Reconstruction, Media, Forensic Center & ADB
+# ---------------------------------------------------------------------------
+
+
+
+@app.post("/api/backups/analyze")
+def api_analyze_backups(payload: dict[str, Any]) -> dict[str, Any]:
+    """Deep v3.0 backup intelligence: SQLite header/truncation, validated WAL merge, freelist & key_id reconciliation."""
+    raw_paths = payload.get("paths")
+    if not isinstance(raw_paths, list) or not raw_paths or len(raw_paths) > 50 or not all(isinstance(x, str) for x in raw_paths):
+        raise HTTPException(400, "Provide 'paths': a list of 1-50 file paths")
+    targets = [_validate_allowed_file(raw) for raw in raw_paths]
+    try:
+        report = analyze_backup_set(targets)
+    except (ValueError, OSError) as exc:
+        raise HTTPException(400, str(exc)) from exc
+    AUDIT_LOG.log("backup_set_analyzed", status="ok", details={"files": len(targets), "overall": report["overall_status"]})
+    return report
+
+@app.get("/api/backup/chronology")
+def api_backup_chronology() -> dict[str, Any]:
+    """Return chronological backup ordering, incremental detection, and compatibility matrix."""
+    if LAST_REPORT is None:
+        raise HTTPException(400, "Run a scan first")
+    entries = LAST_REPORT.get("entries", [])
+    return {
+        "chronology": analyze_backup_chronology(entries),
+        "compatibility_report": generate_backup_compatibility_report(entries),
+    }
+
+
+@app.post("/api/backup/reconcile-ids")
+def api_reconcile_ids(payload: dict[str, Any]) -> dict[str, Any]:
+    """Reconcile message IDs and detect sequence gaps across one or more SQLite backups."""
+    raw_paths = payload.get("db_paths") or []
+    if not isinstance(raw_paths, list) or not raw_paths:
+        raise HTTPException(400, "Provide a non-empty 'db_paths' list")
+    validated = [_validate_allowed_file(p) for p in raw_paths[:10]]
+    return reconcile_message_ids(validated)
+
+
+@app.post("/api/chat/reconstruct")
+def api_chat_reconstruct(payload: dict[str, Any]) -> dict[str, Any]:
+    """Reconstruct unified conversation history across multiple accessible SQLite backup copies."""
+    raw_paths = payload.get("db_paths") or []
+    if not isinstance(raw_paths, list) or not raw_paths:
+        raise HTTPException(400, "Provide a non-empty 'db_paths' list")
+    validated = [_validate_allowed_file(p) for p in raw_paths[:10]]
+    return reconstruct_conversation_history(validated)
+
+
+@app.post("/api/chat/deleted-candidates")
+def api_deleted_candidates(payload: dict[str, Any]) -> dict[str, Any]:
+    """Analyze SQLite freelist pages, WAL frames, ID gaps, and older backups for deleted-record candidates."""
+    latest_raw = payload.get("latest_db_path")
+    if not latest_raw:
+        raise HTTPException(400, "'latest_db_path' is required")
+    latest = _validate_allowed_file(latest_raw)
+    older_raw = payload.get("older_db_paths") or []
+    older = [_validate_allowed_file(p) for p in older_raw[:10]] if isinstance(older_raw, list) else []
+    return analyze_deleted_candidates(latest, older_db_paths=older or None)
+
+
+@app.post("/api/chat/missing-report")
+def api_missing_records_report(payload: dict[str, Any]) -> dict[str, Any]:
+    """Generate a missing message ID, time gap, and missing attachment report."""
+    raw_paths = payload.get("db_paths") or []
+    if not isinstance(raw_paths, list) or not raw_paths:
+        raise HTTPException(400, "Provide a non-empty 'db_paths' list")
+    validated = [_validate_allowed_file(p) for p in raw_paths[:10]]
+    media_entries = LAST_REPORT.get("entries", []) if LAST_REPORT else []
+    return generate_missing_records_report(validated, media_entries=media_entries)
+
+
+@app.post("/api/media/batch")
+def api_media_batch(payload: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Paginated media batch view with corruption taxonomy and large-file flagging."""
+    if LAST_REPORT is None:
+        raise HTTPException(400, "Run a scan first")
+    body = payload or {}
+    return batch_process_media(
+        LAST_REPORT.get("entries", []),
+        page=int(body.get("page", 1)),
+        page_size=int(body.get("page_size", 50)),
+        max_file_bytes=int(body["max_file_bytes"]) if body.get("max_file_bytes") else None,
+    )
+
+
+@app.post("/api/media/metadata")
+def api_media_metadata(payload: dict[str, Any]) -> dict[str, Any]:
+    """Inspect extended metadata, dimensions, EXIF drift, and corruption class of a single media file."""
+    raw_path = payload.get("path")
+    if not raw_path:
+        raise HTTPException(400, "'path' is required")
+    safe = _validate_allowed_file(raw_path)
+    return inspect_media_metadata(safe)
+
+
+@app.post("/api/evidence/notes")
+def api_add_evidence_note(payload: dict[str, Any]) -> dict[str, Any]:
+    """Add a timestamped investigator note to the forensic evidence ledger."""
+    try:
+        entry = EVIDENCE_LEDGER.add_investigator_note(
+            note=str(payload.get("note", "")),
+            operator=str(payload.get("operator", "local-investigator")),
+            evidence_id=payload.get("evidence_id") or None,
+            category=str(payload.get("category", "observation")),
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    AUDIT_LOG.log("investigator_note_added", status="ok", details={"note_id": entry["note_id"]})
+    return entry
+
+
+@app.post("/api/evidence/acquisition")
+def api_record_acquisition(payload: dict[str, Any]) -> dict[str, Any]:
+    """Record a source acquisition provenance log entry."""
+    source_path = str(payload.get("source_path", "")).strip()
+    if not source_path:
+        raise HTTPException(400, "'source_path' is required")
+    entry = EVIDENCE_LEDGER.record_acquisition_log(
+        source_path=source_path,
+        method=str(payload.get("method", "local_read_only_scan")),
+        operator=str(payload.get("operator", "local-investigator")),
+        device_serial=str(payload.get("device_serial", "")),
+        sha256=str(payload.get("sha256", "")),
+        notes=str(payload.get("notes", "")),
+    )
+    AUDIT_LOG.log("acquisition_logged", status="ok", details={"acquisition_id": entry["acquisition_id"]})
+    return entry
+
+
+@app.get("/api/evidence/events")
+def api_search_evidence_events(
+    q: str = "",
+    event_type: str | None = None,
+    evidence_id: str | None = None,
+    limit: int = 100,
+) -> dict[str, Any]:
+    """Search unified forensic event history (chain-of-custody, acquisitions, exports, notes)."""
+    events = EVIDENCE_LEDGER.search_events(query=q, event_type=event_type, evidence_id=evidence_id, limit=limit)
+    return {"count": len(events), "events": events}
+
+
+@app.get("/api/adb/compatibility")
+def api_adb_compatibility() -> dict[str, Any]:
+    """Return Android/Termux/ADB device compatibility diagnostics."""
+    return generate_device_compatibility_report()
+
+
+@app.post("/api/adb/resume-plan")
+def api_adb_resume_plan(payload: dict[str, Any]) -> dict[str, Any]:
+    """Plan interrupted-transfer recovery by comparing current scan inventory against a destination folder."""
+    if LAST_REPORT is None:
+        raise HTTPException(400, "Run a scan first")
+    dest_raw = payload.get("destination")
+    if not dest_raw:
+        raise HTTPException(400, "'destination' is required")
+    dest_path = validate_safe_path(dest_raw, must_exist=False, allow_symlinks=False)
+    return plan_resumable_transfer(LAST_REPORT.get("entries", []), dest_path)
+
+
+@app.post("/api/export/encrypt")
+def api_encrypt_export(payload: dict[str, Any]) -> dict[str, Any]:
+    """Encrypt the generated forensic evidence ZIP bundle with an AES-256-GCM passphrase."""
+    passphrase = str(payload.get("passphrase", ""))
+    if len(passphrase) < 12:
+        raise HTTPException(400, "Passphrase must be at least 12 characters")
+    bundle_path = REPORT_DIR / "forensic-evidence-bundle.zip"
+    if not bundle_path.exists():
+        if LAST_REPORT is not None:
+            write_forensic_bundle(REPORT_DIR)
+        else:
+            raise HTTPException(404, "No forensic bundle exists yet; run a scan first.")
+    out_path = REPORT_DIR / "forensic-evidence-bundle.zip.wre3enc"
+    result = encrypt_export_bundle(bundle_path, out_path, passphrase)
+    AUDIT_LOG.log("encrypted_bundle_created", status="ok", details={"size": result["size"]})
+    return result
+
+
 app.mount("/", StaticFiles(directory=BASE / "web", html=True), name="web")
+
