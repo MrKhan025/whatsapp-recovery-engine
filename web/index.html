@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
-  <title>WhatsApp Recovery Engine v2.0 — Digital Forensics &amp; Backup Recovery Platform</title>
+  <title>WhatsApp Recovery Engine v3.0 — Digital Forensics &amp; Backup Recovery Platform</title>
   <link rel="stylesheet" href="/style.css">
 </head>
 <body>
@@ -11,7 +11,7 @@
     <!-- Sidebar / 12-Section Responsive Navigation -->
     <aside class="sidebar">
       <div class="brand">
-        <div class="brand-badge">WRE v2.0</div>
+        <div class="brand-badge">WRE v3.0</div>
         <div>
           <strong id="sidebarTitle">Recovery Engine</strong>
           <small>Digital Forensics Suite</small>
@@ -68,7 +68,7 @@
       <header class="topbar">
         <div>
           <p class="eyebrow">VERSION 2.0 • OFFLINE-FIRST • DIGITAL FORENSICS &amp; BACKUP RECOVERY PLATFORM</p>
-          <h1 id="title">WhatsApp Recovery Engine v2.0</h1>
+          <h1 id="title">WhatsApp Recovery Engine v3.0</h1>
           <p id="subtitle" class="subtitle-text">Professional Digital Forensics, Backup Intelligence, Media Discovery &amp; Dual SHA-256/512 Verification</p>
         </div>
         <div class="topbar-actions">
@@ -105,7 +105,7 @@
         </div>
         <form id="scanForm" class="scan-form">
           <input id="source" required placeholder="/path/to/WhatsApp or ./sample-data/snapshot_v2" aria-label="Folder path">
-          <button type="submit" id="scanBtn">Scan Folder</button>
+          <button type="submit" id="scanBtn" aria-label="Start read-only scan">Scan Folder</button>
         </form>
         <p id="message" class="status-msg" role="status"></p>
       </section>
@@ -263,6 +263,18 @@
           </div>
           <div id="dbCompareOutput" class="comparison-output"></div>
         </div>
+
+        <div class="card v3-panel" id="v3ChatReconstructPanel">
+          <div class="card-header">
+            <h3>v3.0 Historical Reconstruction &amp; Deleted-Record Candidates</h3>
+            <div class="btn-row">
+              <button id="v3ReconstructChatsBtn" type="button" class="secondary">Reconstruct Across Sample DBs</button>
+              <button id="v3DeletedCandidatesBtn" type="button" class="secondary">Analyze Deleted Candidates</button>
+            </div>
+          </div>
+          <p class="muted">Preserves source provenance and confidence labels (<code>verified_primary</code>, <code>verified_historical_copy</code>, <code>inferred_remnant</code>). Never fabricates permanently deleted messages.</p>
+          <pre id="v3ChatReconstructOut" class="code-box" aria-live="polite">Click an action above to inspect multi-backup reconstruction or deleted-record indicators.</pre>
+        </div>
       </section>
 
       <!-- 4. BACKUP INTELLIGENCE -->
@@ -297,6 +309,15 @@
             <button type="button" id="compare">Compare Snapshots</button>
           </div>
           <div id="comparison" class="comparison-output"></div>
+        </div>
+
+        <div class="card v3-panel" id="v3BackupChronologyPanel">
+          <div class="card-header">
+            <h3>v3.0 Backup Chronology &amp; Compatibility Matrix</h3>
+            <div class="btn-row"><button id="v3LoadChronologyBtn" type="button" class="secondary">Load Chronology &amp; Compatibility</button><button id="v3DeepBackupIntelBtn" type="button" class="primary">Run Deep SQLite/WAL Analysis</button></div>
+          </div>
+          <p class="muted">Orders accessible backups chronologically, flags incremental vs. duplicate files, and distinguishes validated SQLite payloads from header-only encrypted backups.</p>
+          <pre id="v3ChronologyOut" class="code-box" aria-live="polite">Run a scan, then click "Load Chronology &amp; Compatibility".</pre>
         </div>
       </section>
 
@@ -350,6 +371,19 @@
           </div>
           <div id="previewBody" class="preview-container"></div>
         </section>
+
+        <div class="card v3-panel" id="v3MediaBatchPanel">
+          <div class="card-header">
+            <h3>v3.0 Paginated Media Batch &amp; Corruption Taxonomy</h3>
+            <div class="btn-row">
+              <button id="v3MediaPrevBtn" type="button" class="secondary">Prev Page</button>
+              <span id="v3MediaPageLabel" class="pill">Page 1</span>
+              <button id="v3MediaNextBtn" type="button" class="secondary">Next Page</button>
+              <button id="v3MediaBatchBtn" type="button" class="secondary">Load Batch Taxonomy</button>
+            </div>
+          </div>
+          <pre id="v3MediaBatchOut" class="code-box" aria-live="polite">Run a scan, then load paginated media corruption taxonomy.</pre>
+        </div>
       </section>
 
       <!-- 6. TIMELINE EXPLORER -->
@@ -391,6 +425,14 @@
             </div>
           </div>
         </div>
+
+        <div class="card v3-panel" id="v3AdbCompatPanel">
+          <div class="card-header">
+            <h3>v3.0 Android / Termux / ADB Compatibility Report</h3>
+            <button id="v3AdbCompatBtn" type="button" class="secondary">Run Compatibility Diagnostics</button>
+          </div>
+          <pre id="v3AdbCompatOut" class="code-box" aria-live="polite">Click "Run Compatibility Diagnostics" to inspect Android Scoped Storage and ADB readiness.</pre>
+        </div>
       </section>
 
       <!-- 8. EVIDENCE MANAGER -->
@@ -413,6 +455,22 @@
               <tbody id="evidenceTableBody"><tr><td colspan="6" class="empty">Run a scan to auto-register discovered backup evidence.</td></tr></tbody>
             </table>
           </div>
+        </div>
+
+        <div class="card v3-panel" id="v3ForensicNotesPanel">
+          <div class="card-header">
+            <h3>v3.0 Investigator Notes &amp; Searchable Event History</h3>
+          </div>
+          <div class="form-row">
+            <input id="v3NoteInput" type="text" placeholder="Add timestamped investigator note..." aria-label="Investigator note" />
+            <input id="v3NoteOperator" type="text" value="local-investigator" placeholder="Operator" aria-label="Operator name" />
+            <button id="v3AddNoteBtn" type="button" class="primary">Save Note</button>
+          </div>
+          <div class="form-row" style="margin-top:0.5rem;">
+            <input id="v3EventSearchInput" type="text" placeholder="Search custody, acquisitions, exports, notes..." aria-label="Search forensic events" />
+            <button id="v3SearchEventsBtn" type="button" class="secondary">Search Events</button>
+          </div>
+          <pre id="v3EventsOut" class="code-box" aria-live="polite">Add a note or search forensic event history.</pre>
         </div>
       </section>
 
@@ -478,6 +536,7 @@
               <h3>1. Comprehensive Forensic PDF Report</h3>
               <p>Executive summary, recovery readiness, backup health, category counts, and SHA-256 file inventory.</p>
               <a class="btn-link" href="/api/report/pdf" target="_blank">Download PDF Report</a>
+              <a class="btn-link secondary-link" href="/api/report/html" target="_blank">Download HTML Forensic Report</a>
             </article>
             <article class="report-card">
               <h3>2. Full JSON Scan Inventory</h3>
@@ -572,6 +631,17 @@ python main.py</pre>
         <strong>Security &amp; Privacy Guarantee:</strong> 100% local processing • Read-only source scanning • Dual SHA-256/SHA-512 verification • No telemetry • No cloud uploads • No encryption or permission bypass.
       </footer>
     </main>
+  </div>
+
+  <div id="v3ConfirmModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="v3ConfirmTitle" hidden>
+    <div class="modal-card">
+      <h3 id="v3ConfirmTitle">Confirm Operation</h3>
+      <p id="v3ConfirmMessage">Are you sure you want to proceed?</p>
+      <div class="btn-row" style="justify-content:flex-end;margin-top:1rem;">
+        <button id="v3ConfirmCancel" type="button" class="secondary">Cancel</button>
+        <button id="v3ConfirmOk" type="button" class="primary">Confirm</button>
+      </div>
+    </div>
   </div>
   <script src="/app.js"></script>
 </body>

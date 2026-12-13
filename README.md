@@ -1,12 +1,12 @@
 <div align="center">
 
-# WhatsApp Recovery Engine — v2.0
+# WhatsApp Recovery Engine — v3.0
 
 ### Professional Digital Forensics, Backup Intelligence, Media Recovery & Evidence Verification Platform
 
-[![Version](https://img.shields.io/badge/version-2.1.0-10b981?style=for-the-badge)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-3.0.0-10b981?style=for-the-badge)](CHANGELOG.md)
 [![Python](https://img.shields.io/badge/python-3.11%2B-3b82f6?style=for-the-badge&logo=python&logoColor=white)](pyproject.toml)
-[![FastAPI](https://img.shields.io/badge/FastAPI-0.110%2B-059669?style=for-the-badge&logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com/)
+[![FastAPI](https://img.shields.io/badge/FastAPI-0.137.2%2B-059669?style=for-the-badge&logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com/)
 [![Security](https://img.shields.io/badge/Offline--First-Read--Only%20Forensics-f59e0b?style=for-the-badge)](SECURITY.md)
 [![License: MIT](https://img.shields.io/badge/License-MIT-6366f1?style=for-the-badge)](LICENSE)
 
@@ -20,7 +20,7 @@
 
 ## Table of Contents
 
-1. [Overview & v2.0 Core Subsystems](#1-overview--v20-core-subsystems)
+1. [Overview & v3.0 Core Subsystems](#1-overview--v30-core-subsystems)
 2. [Android (Termux) — Complete Step-by-Step Commands](#2-android-termux--complete-step-by-step-commands)
 3. [Windows 10 / 11 — Complete Step-by-Step Commands](#3-windows-10--11--complete-step-by-step-commands)
 4. [Linux (Ubuntu / Debian / Kali / Fedora) — Complete Step-by-Step Commands](#4-linux-ubuntu--debian--kali--fedora--complete-step-by-step-commands)
@@ -33,7 +33,7 @@
 
 ---
 
-## 1. Overview & v2.0 Core Subsystems
+## 1. Overview & v3.0 Core Subsystems
 
 **WhatsApp Recovery Engine v2.0** is an offline-first digital forensics, backup intelligence, media recovery, and cryptographic verification platform for inspecting user-authorized WhatsApp (`com.whatsapp`) and WhatsApp Business (`com.whatsapp.w4b`) backups and chat exports.
 

@@ -440,3 +440,122 @@ def filter_media_entries(
         filtered.append(item)
 
     return filtered
+
+
+# ---------------------------------------------------------------------------
+# v3.0 Media Corruption Taxonomy, Metadata Inspection, Missing Attachments & Batching
+# ---------------------------------------------------------------------------
+
+
+def classify_corruption_detail(entry: dict[str, Any]) -> dict[str, Any]:
+    """Return a structured corruption classification for a scanned media entry."""
+    size = int(entry.get("size", 0))
+    corrupt = bool(entry.get("corrupt"))
+    reason = str(entry.get("corruption_reason") or "")
+    sig = str(entry.get("signature") or "")
+
+    if size == 0:
+        code = "empty_zero_bytes"
+    elif not corrupt:
+        code = "intact"
+    elif "truncat" in reason.lower() or size < 16:
+        code = "truncated_header"
+    elif sig == "mismatch" or "header" in reason.lower() or "magic" in reason.lower():
+        code = "signature_mismatch"
+    elif "unreadable" in reason.lower() or "decode" in reason.lower():
+        code = "unreadable_stream"
+    else:
+        code = "corrupt_other"
+
+    return {
+        "name": entry.get("name", ""),
+        "relative_path": entry.get("relative_path", ""),
+        "category": entry.get("category", "other"),
+        "corruption_class": code,
+        "corrupt": corrupt or size == 0,
+        "reason": reason or ("File is 0 bytes." if size == 0 else "OK"),
+        "size": size,
+    }
+
+
+def inspect_media_metadata(path: Path | str) -> dict[str, Any]:
+    """Inspect extended media metadata (dimensions, format, EXIF/timestamp drift) safely."""
+    p = Path(path)
+    integrity = inspect_media_integrity(p)
+    ts_meta = extract_media_timestamp_metadata(p)
+    cat = classify_media_file(p)
+    stat = p.stat()
+
+    dimensions: dict[str, Any] | None = None
+    if cat in ("photos", "stickers", "gifs", "thumbnails") and not integrity.get("corrupt") and stat.st_size > 0:
+        try:
+            from PIL import Image
+            Image.MAX_IMAGE_PIXELS = 40_000_000
+            with Image.open(p, formats=["JPEG", "PNG", "GIF", "WEBP", "BMP"]) as im:
+                dimensions = {
+                    "width": im.width,
+                    "height": im.height,
+                    "format": im.format,
+                    "mode": im.mode,
+                }
+        except Exception:
+            dimensions = None
+
+    return {
+        "name": p.name,
+        "path": str(p),
+        "size": stat.st_size,
+        "category": cat,
+        "integrity": integrity,
+        "corruption_class": classify_corruption_detail({
+            "name": p.name,
+            "size": stat.st_size,
+            "corrupt": integrity.get("corrupt"),
+            "corruption_reason": integrity.get("corruption_reason"),
+            "signature": integrity.get("signature"),
+        })["corruption_class"],
+        "dimensions": dimensions,
+        "timestamp_meta": ts_meta,
+    }
+
+
+def batch_process_media(
+    entries: list[dict[str, Any]],
+    *,
+    page: int = 1,
+    page_size: int = 50,
+    max_file_bytes: int | None = None,
+) -> dict[str, Any]:
+    """Process media entries in paginated batches with large-file flagging and corruption taxonomy."""
+    media = [e for e in entries if e.get("kind") == "media"]
+    page = max(1, int(page))
+    page_size = max(1, min(int(page_size), 250))
+
+    taxonomy_counts: dict[str, int] = {}
+    oversized: list[dict[str, Any]] = []
+    classified: list[dict[str, Any]] = []
+
+    for e in media:
+        detail = classify_corruption_detail(e)
+        cls = detail["corruption_class"]
+        taxonomy_counts[cls] = taxonomy_counts.get(cls, 0) + 1
+        is_large = bool(max_file_bytes and int(e.get("size", 0)) > max_file_bytes)
+        if is_large:
+            oversized.append({"name": e.get("name"), "size": e.get("size"), "limit": max_file_bytes})
+        classified.append({**e, "corruption_class": cls, "exceeds_batch_size_limit": is_large})
+
+    total = len(classified)
+    total_pages = max(1, (total + page_size - 1) // page_size)
+    start = (page - 1) * page_size
+    items = classified[start:start + page_size]
+
+    return {
+        "page": page,
+        "page_size": page_size,
+        "total_items": total,
+        "total_pages": total_pages,
+        "corruption_taxonomy": taxonomy_counts,
+        "oversized_count": len(oversized),
+        "oversized_files": oversized,
+        "items": items,
+    }

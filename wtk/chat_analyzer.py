@@ -1071,3 +1071,262 @@ def compare_chat_databases(
             "Records listed under 'missing_in_new' are recoverable only because they exist in the older snapshot."
         ),
     }
+
+
+# ---------------------------------------------------------------------------
+# v3.0 Multi-Backup Reconstruction, Deleted-Record Candidates & Missing Reports
+# ---------------------------------------------------------------------------
+
+
+def reconstruct_conversation_history(db_paths: list[Path | str]) -> dict[str, Any]:
+    """Reconstruct unified conversation history across multiple accessible user-owned SQLite backups.
+
+    Preserves source provenance and confidence labels for every message without fabricating records.
+    """
+    if not db_paths:
+        raise ValueError("At least one SQLite database path is required.")
+
+    ordered_dbs: list[dict[str, Any]] = []
+    for raw in db_paths:
+        p = Path(raw)
+        info = inspect_chat_database(p, sample_limit=5000)
+        ordered_dbs.append({"path": str(p), "name": p.name, "info": info})
+
+    valid_dbs = [d for d in ordered_dbs if d["info"].get("ok")]
+    if not valid_dbs:
+        return {
+            "databases_processed": len(db_paths),
+            "valid_databases": 0,
+            "reconstructed_messages": [],
+            "summary": {
+                "total_unique_messages": 0,
+                "present_in_latest": 0,
+                "reconstructed_from_older_backup": 0,
+                "modified_across_backups": 0,
+                "duplicates_resolved": 0,
+            },
+            "disclaimer": "No valid SQLite databases were accessible for reconstruction.",
+        }
+
+    latest_db = valid_dbs[-1]
+    latest_by_id: dict[str, dict[str, Any]] = {
+        str(m["id"]): m for m in latest_db["info"].get("sample_messages", [])
+    }
+
+    merged: dict[str, dict[str, Any]] = {}
+    duplicates_resolved = 0
+
+    for idx, db_item in enumerate(valid_dbs):
+        db_name = db_item["name"]
+        db_path_str = db_item["path"]
+        is_latest = idx == len(valid_dbs) - 1
+        for msg in db_item["info"].get("sample_messages", []):
+            mid = str(msg["id"])
+            if mid not in merged:
+                classification = "present_in_latest" if is_latest else "reconstructed_from_older_backup"
+                confidence = "verified_primary" if is_latest else "verified_historical_copy"
+                merged[mid] = {
+                    **msg,
+                    "source_reference": db_name,
+                    "source_path": db_path_str,
+                    "seen_in_backups": [db_name],
+                    "recovery_classification": classification,
+                    "confidence_label": confidence,
+                    "historical_variants": [],
+                }
+            else:
+                duplicates_resolved += 1
+                existing = merged[mid]
+                if db_name not in existing["seen_in_backups"]:
+                    existing["seen_in_backups"].append(db_name)
+                if msg.get("sha256") != existing.get("sha256"):
+                    existing["historical_variants"].append({
+                        "source_reference": existing["source_reference"],
+                        "text": existing.get("text", ""),
+                        "timestamp": existing.get("timestamp"),
+                        "sha256": existing.get("sha256"),
+                    })
+                    existing["text"] = msg.get("text", "")
+                    existing["timestamp"] = msg.get("timestamp")
+                    existing["raw_timestamp"] = msg.get("raw_timestamp")
+                    existing["sha256"] = msg.get("sha256")
+                    existing["source_reference"] = db_name
+                    existing["source_path"] = db_path_str
+                    existing["recovery_classification"] = "modified_across_backups"
+                    existing["confidence_label"] = "verified_primary" if is_latest else "verified_historical_copy"
+                elif is_latest and existing["recovery_classification"] == "reconstructed_from_older_backup":
+                    existing["recovery_classification"] = "present_in_latest"
+                    existing["confidence_label"] = "verified_primary"
+
+    # Re-verify classification for any record absent from latest
+    for mid, rec in merged.items():
+        if mid not in latest_by_id and rec["recovery_classification"] == "present_in_latest":
+            rec["recovery_classification"] = "reconstructed_from_older_backup"
+            rec["confidence_label"] = "verified_historical_copy"
+
+    records = sorted(
+        merged.values(),
+        key=lambda m: (m.get("raw_timestamp") or 0, str(m.get("id", ""))),
+    )
+
+    counts = {
+        "total_unique_messages": len(records),
+        "present_in_latest": sum(1 for r in records if r["recovery_classification"] == "present_in_latest"),
+        "reconstructed_from_older_backup": sum(
+            1 for r in records if r["recovery_classification"] == "reconstructed_from_older_backup"
+        ),
+        "modified_across_backups": sum(
+            1 for r in records if r["recovery_classification"] == "modified_across_backups"
+        ),
+        "duplicates_resolved": duplicates_resolved,
+    }
+
+    return {
+        "databases_processed": len(db_paths),
+        "valid_databases": len(valid_dbs),
+        "latest_source": latest_db["name"],
+        "summary": counts,
+        "reconstructed_messages": records,
+        "disclaimer": (
+            "Messages labeled 'reconstructed_from_older_backup' were present in an earlier user-owned backup "
+            "and absent from the latest backup. No permanently deleted or overwritten records are fabricated."
+        ),
+    }
+
+
+def analyze_deleted_candidates(
+    latest_db_path: Path | str,
+    older_db_paths: list[Path | str] | None = None,
+) -> dict[str, Any]:
+    """Identify deleted-record candidates from SQLite freelist pages, WAL frames, ID gaps, and older backups."""
+    p = Path(latest_db_path)
+    latest_info = inspect_chat_database(p, sample_limit=5000)
+    if not latest_info.get("ok"):
+        return {
+            "database": str(p),
+            "ok": False,
+            "error": latest_info.get("integrity", "unreadable"),
+            "candidates": [],
+        }
+
+    # Inspect SQLite freelist_count in read-only mode
+    freelist_count = 0
+    page_size = 0
+    try:
+        conn = open_sqlite_readonly(p)
+        try:
+            freelist_count = int(conn.execute("PRAGMA freelist_count;").fetchone()[0])
+            page_size = int(conn.execute("PRAGMA page_size;").fetchone()[0])
+        finally:
+            conn.close()
+    except Exception:
+        freelist_count = 0
+
+    wal_info = latest_info.get("wal_diagnostics", {})
+    numeric_ids = sorted({
+        int(m["id"]) for m in latest_info.get("sample_messages", [])
+        if str(m.get("id", "")).isdigit()
+    })
+    id_gaps: list[dict[str, Any]] = []
+    for a, b in zip(numeric_ids, numeric_ids[1:]):
+        if b - a > 1:
+            id_gaps.append({
+                "from_id": a + 1,
+                "to_id": b - 1,
+                "missing_count": b - a - 1,
+                "classification": "deleted_record_candidate",
+                "confidence_label": "inferred_remnant",
+            })
+
+    historical_recoverables: list[dict[str, Any]] = []
+    if older_db_paths:
+        latest_ids = {str(m["id"]) for m in latest_info.get("sample_messages", [])}
+        seen_hist: set[str] = set()
+        for old_raw in older_db_paths:
+            old_p = Path(old_raw)
+            old_info = inspect_chat_database(old_p, sample_limit=5000)
+            if not old_info.get("ok"):
+                continue
+            for m in old_info.get("sample_messages", []):
+                mid = str(m["id"])
+                if mid not in latest_ids and mid not in seen_hist:
+                    seen_hist.add(mid)
+                    historical_recoverables.append({
+                        **m,
+                        "source_reference": old_p.name,
+                        "classification": "reconstructed_from_older_backup",
+                        "confidence_label": "verified_historical_copy",
+                    })
+
+    return {
+        "database": str(p),
+        "ok": True,
+        "sqlite_freelist_pages": freelist_count,
+        "sqlite_freelist_bytes": freelist_count * page_size,
+        "wal_uncheckpointed_frames": int(wal_info.get("uncheckpointed_frames", 0)),
+        "id_sequence_gaps": id_gaps,
+        "id_gap_missing_count": sum(g["missing_count"] for g in id_gaps),
+        "recoverable_from_older_backups": historical_recoverables,
+        "recoverable_from_older_count": len(historical_recoverables),
+        "disclaimer": (
+            "Freelist pages, WAL frames, and ID sequence gaps are forensic indicators of potential prior deletions "
+            "('inferred_remnant') and do not guarantee readable content. Only records labeled "
+            "'verified_historical_copy' were directly verified in an older accessible backup."
+        ),
+    }
+
+
+def generate_missing_records_report(
+    db_paths: list[Path | str],
+    media_entries: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Produce a consolidated report of missing message IDs, time gaps, and missing media attachments."""
+    if not db_paths:
+        return {"databases": 0, "id_gaps": [], "time_gaps": [], "missing_attachments": []}
+
+    latest = Path(db_paths[-1])
+    older = [Path(p) for p in db_paths[:-1]]
+    deleted_analysis = analyze_deleted_candidates(latest, older_db_paths=older or None)
+    latest_info = inspect_chat_database(latest, sample_limit=5000)
+
+    missing_attachments: list[dict[str, Any]] = []
+    if media_entries is not None and latest_info.get("ok"):
+        known_names = {str(e.get("name", "")).lower() for e in media_entries}
+        known_rels = {str(e.get("relative_path", "")).replace("\\", "/").lower() for e in media_entries}
+        try:
+            conn = open_sqlite_readonly(latest)
+            try:
+                tables = {
+                    row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+                }
+                if "message_media" in tables:
+                    rows = conn.execute(
+                        "SELECT message_row_id, file_path, file_size, sha256 FROM message_media"
+                    ).fetchall()
+                    for row in rows:
+                        fpath = str(row[1] or "")
+                        norm = fpath.replace("\\", "/").lower()
+                        fname = Path(fpath).name.lower() if fpath else ""
+                        if fname and fname not in known_names and norm not in known_rels:
+                            missing_attachments.append({
+                                "message_row_id": str(row[0]),
+                                "expected_file_path": fpath,
+                                "expected_size": row[2],
+                                "expected_sha256": row[3],
+                                "status": "missing_on_disk",
+                            })
+            finally:
+                conn.close()
+        except Exception:
+            pass
+
+    return {
+        "latest_database": latest.name,
+        "older_databases_checked": [p.name for p in older],
+        "id_gap_missing_count": deleted_analysis.get("id_gap_missing_count", 0),
+        "id_sequence_gaps": deleted_analysis.get("id_sequence_gaps", []),
+        "recoverable_from_older_count": deleted_analysis.get("recoverable_from_older_count", 0),
+        "time_gaps": latest_info.get("timeline_analysis", {}).get("gaps", []),
+        "missing_attachment_count": len(missing_attachments),
+        "missing_attachments": missing_attachments,
+    }

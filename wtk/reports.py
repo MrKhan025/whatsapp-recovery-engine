@@ -421,3 +421,136 @@ def generate_all_scan_reports(report: dict[str, Any], output: Path | str) -> dic
     }
     paths["bundle"] = str(write_forensic_bundle(out_dir))
     return paths
+
+
+# ---------------------------------------------------------------------------
+# v3.0 HTML Forensic Report Generator
+# ---------------------------------------------------------------------------
+
+import html as _html  # noqa: E402
+
+
+def write_html_forensic_report(
+    scan: dict[str, Any],
+    output_path: Path,
+    *,
+    evidence_state: dict[str, Any] | None = None,
+    comparison: dict[str, Any] | None = None,
+) -> Path:
+    """Write a self-contained, XSS-escaped HTML forensic analysis report (owner-only 0600)."""
+    esc = _html.escape
+    bh = scan.get("backup_health") or {}
+    compat = bh.get("compatibility_report") or {}
+    est = scan.get("recovery_estimate") or {}
+    ai = scan.get("forensic_ai") or {}
+
+    compat_rows = "".join(
+        f"<tr><td>{esc(str(r.get('name', '')))}</td>"
+        f"<td>{esc(str(r.get('format', '')))}</td>"
+        f"<td>{int(r.get('size', 0)):,} B</td>"
+        f"<td><strong>{esc(str(r.get('compatibility_status', '')))}</strong></td>"
+        f"<td>{esc(str(r.get('note', '')))}</td></tr>"
+        for r in compat.get("items", [])
+    ) or "<tr><td colspan='5'>No backup files inspected.</td></tr>"
+
+    verified_findings = "".join(
+        f"<li><strong>{esc(str(f.get('type', '')))}:</strong> {esc(str(f.get('statement', '')))}</li>"
+        for f in ai.get("verified_findings", [])
+    ) or "<li>No verified findings recorded.</li>"
+
+    inferred_obs = "".join(
+        f"<li><strong>{esc(str(f.get('type', '')))}:</strong> {esc(str(f.get('statement', '')))}</li>"
+        for f in ai.get("inferred_observations", [])
+    ) or "<li>No inferred observations recorded.</li>"
+
+    custody_rows = ""
+    notes_rows = ""
+    if evidence_state:
+        custody_rows = "".join(
+            f"<tr><td>{esc(str(c.get('timestamp', '')))}</td>"
+            f"<td>{esc(str(c.get('evidence_id', '')))}</td>"
+            f"<td>{esc(str(c.get('action', '')))}</td>"
+            f"<td>{esc(str(c.get('operator', '')))}</td></tr>"
+            for c in evidence_state.get("chain_of_custody", [])[:50]
+        )
+        notes_rows = "".join(
+            f"<li>[{esc(str(n.get('timestamp', '')))}] <strong>{esc(str(n.get('operator', '')))}</strong> "
+            f"({esc(str(n.get('category', '')))}): {esc(str(n.get('note', '')))}</li>"
+            for n in evidence_state.get("investigator_notes", [])[:50]
+        )
+
+    cmp_section = ""
+    if comparison and isinstance(comparison.get("summary"), dict):
+        s = comparison["summary"]
+        cmp_section = (
+            "<section><h2>Before / After Snapshot Comparison</h2>"
+            f"<p>Added: <strong>{s.get('added', 0)}</strong> | "
+            f"Removed: <strong>{s.get('removed', 0)}</strong> | "
+            f"Changed: <strong>{s.get('changed', 0)}</strong> | "
+            f"Unchanged: <strong>{s.get('unchanged', 0)}</strong></p></section>"
+        )
+
+    doc = f"""<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>WhatsApp Recovery Engine v3.0 — Forensic Analysis Report</title>
+<style>
+  body {{ font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background:#0f172a; color:#e2e8f0; margin:0; padding:2rem; line-height:1.5; }}
+  .wrap {{ max-width:1040px; margin:0 auto; }}
+  h1,h2 {{ color:#38bdf8; margin-top:1.5rem; }}
+  .notice {{ background:#1e293b; border-left:4px solid #f59e0b; padding:0.9rem 1.1rem; border-radius:6px; margin:1rem 0; font-size:0.92rem; }}
+  .kpi {{ display:grid; grid-template-columns:repeat(auto-fit,minmax(160px,1fr)); gap:0.8rem; margin:1rem 0; }}
+  .card {{ background:#1e293b; padding:0.9rem; border-radius:8px; border:1px solid #334155; }}
+  .card .val {{ font-size:1.4rem; font-weight:700; color:#f8fafc; }}
+  table {{ width:100%; border-collapse:collapse; margin:0.75rem 0; font-size:0.9rem; }}
+  th,td {{ border:1px solid #334155; padding:0.5rem 0.65rem; text-align:left; }}
+  th {{ background:#1e293b; color:#93c5fd; }}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>WhatsApp Recovery Engine v3.0 — Forensic Analysis Report</h1>
+  <p>Generated: {esc(_utc_now())} | Source: <code>{esc(str(scan.get("source", "")))}</code></p>
+  <div class="notice">
+    <strong>Forensic Honesty &amp; Non-Certification Notice:</strong> This report summarizes read-only local inspection of user-owned backups.
+    WhatsApp Recovery Engine is an offline analysis toolkit and is <strong>not</strong> independently court-certified forensic software.
+    Verified findings are separated from inferred observations; permanently overwritten data cannot be recovered.
+  </div>
+  <div class="kpi">
+    <div class="card"><div>Files Scanned</div><div class="val">{int(scan.get("files_scanned", 0))}</div></div>
+    <div class="card"><div>Media Files</div><div class="val">{int(scan.get("media_count", 0))}</div></div>
+    <div class="card"><div>Backup Candidates</div><div class="val">{int(scan.get("backup_candidates", 0))}</div></div>
+    <div class="card"><div>Corrupt Media</div><div class="val">{int(scan.get("corrupt_media_count", 0))}</div></div>
+    <div class="card"><div>Readiness</div><div class="val">{esc(str(est.get("readiness", "Unknown")))}</div></div>
+  </div>
+  <section>
+    <h2>Backup Compatibility Matrix</h2>
+    <table>
+      <thead><tr><th>File</th><th>Format</th><th>Size</th><th>Validation Status</th><th>Detail</th></tr></thead>
+      <tbody>{compat_rows}</tbody>
+    </table>
+  </section>
+  {cmp_section}
+  <section>
+    <h2>Verified Findings (Direct Evidence)</h2>
+    <ul>{verified_findings}</ul>
+    <h2>Inferred Observations (Analytical — Not Guaranteed Recovery)</h2>
+    <ul>{inferred_obs}</ul>
+  </section>
+  <section>
+    <h2>Chain of Custody</h2>
+    <table>
+      <thead><tr><th>Timestamp</th><th>Evidence ID</th><th>Action</th><th>Operator</th></tr></thead>
+      <tbody>{custody_rows or "<tr><td colspan='4'>No custody events recorded yet.</td></tr>"}</tbody>
+    </table>
+    <h2>Investigator Notes</h2>
+    <ul>{notes_rows or "<li>No investigator notes recorded.</li>"}</ul>
+  </section>
+</div>
+</body>
+</html>
+"""
+    write_private_file(output_path, doc.encode("utf-8"), exclusive=False)
+    return output_path

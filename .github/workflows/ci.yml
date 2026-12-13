@@ -1,4 +1,4 @@
-name: CI — Tests & Security Audit (v2.1)
+name: CI — Tests, Type Check & Security Audit (v3.0)
 
 on:
   push:
@@ -14,7 +14,7 @@ permissions:
 
 jobs:
   test-and-audit:
-    name: Pytest, Bandit, Ruff & Dependency Audit (Python ${{ matrix.python-version }})
+    name: Pytest, Mypy, Bandit, Ruff & Dependency Audit (Python ${{ matrix.python-version }})
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
@@ -22,8 +22,6 @@ jobs:
         python-version: ["3.11", "3.12", "3.13"]
 
     steps:
-      # Official checkout: the v2.0 hand-rolled checkout wrote the GITHUB_TOKEN into .git/config
-      # (remote URL) where any later step could read it. persist-credentials: false keeps it out.
       - name: Checkout repository
         uses: actions/checkout@v7
         with:
@@ -53,13 +51,13 @@ jobs:
         continue-on-error: true
         run: ruff check wtk/ main.py
 
-      # Blocking: medium+ severity findings fail the build. B608 is no longer globally skipped;
-      # the few audited dynamic-SQL lines carry a targeted `# nosec` with validated identifiers.
+      - name: Mypy static type check (advisory)
+        continue-on-error: true
+        run: mypy wtk/ main.py
+
       - name: Bandit static security analysis
         run: bandit -q -ll -s B101 -r wtk
 
-      # Blocking: v2.0 ended this step with `|| true` (and ignored a placeholder GHSA id), so
-      # known-vulnerable dependencies never failed CI.
       - name: pip-audit dependency vulnerability check
         run: pip-audit -r requirements.txt --strict
 

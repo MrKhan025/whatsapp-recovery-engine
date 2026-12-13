@@ -2,6 +2,37 @@
 
 All notable changes to **WhatsApp Recovery Engine** are documented in this file.
 
+## [3.0.0] — 2026-12-13 (Major Forensic & Architecture Release)
+
+### Added — Backup Intelligence (Phase 3)
+- **Deep SQLite/WAL/Freelist Engine (`wtk/backup_intel.py`, `POST /api/backups/analyze`, `python main.py analyze-backups`):** 100-byte SQLite header truncation check, `quick_check` + `integrity_check` + `foreign_key_check`, schema-family SHA-256 fingerprint, frame-by-frame WAL salt/checksum validation + non-destructive working-copy WAL merge, opt-in freelist string carving (`fragment`), and restore-resilient `key_id` message reconciliation without silent row caps.
+- **Honest Backup Health Status (`wtk/backup_analyzer.py`):** Returns `"Not Fully Validated"` + `validation_coverage` instead of `"Healthy"` when unvalidated encrypted backups are present.
+- **SQLite `-shm` WAL-index header inspection** (`inspect_sqlite_shm`) alongside existing `-wal` diagnostics.
+- **Backup chronology & incremental detection** (`analyze_backup_chronology`, `GET /api/backup/chronology`): chronological ordering, inter-backup gap intervals, exact duplicate detection, and incremental vs. full/shrunk backup classification.
+- **Multi-database message ID reconciliation** (`reconcile_message_ids`, `POST /api/backup/reconcile-ids`, `python main.py reconcile-ids`).
+- **Honest Backup Compatibility Matrix** (`generate_backup_compatibility_report`): explicitly separates `validated` SQLite DBs from `header_only_needs_key` encrypted backups and `corrupt_or_empty` files.
+
+### Added — Chat Reconstruction & Deleted-Record Candidates (Phase 4)
+- **Multi-backup conversation reconstruction** (`reconstruct_conversation_history`, `POST /api/chat/reconstruct`, `python main.py reconstruct-chats`): merges accessible user-owned SQLite copies chronologically with deterministic duplicate resolution, `source_reference`, `recovery_classification`, and `confidence_label` (`verified_primary` vs `verified_historical_copy`).
+- **Deleted-record candidate analysis** (`analyze_deleted_candidates`, `POST /api/chat/deleted-candidates`): reports SQLite `freelist_count`, WAL uncheckpointed frames, numeric ID sequence gaps (`inferred_remnant`), and messages recoverable from older accessible backups (`verified_historical_copy`) without fabricating deleted content.
+- **Missing records & attachments report** (`generate_missing_records_report`, `POST /api/chat/missing-report`).
+
+### Added — Media Engine, Forensic Center & ADB/Termux (Phases 5–7)
+- **Media corruption taxonomy, extended Pillow/EXIF metadata & paginated batching** (`classify_corruption_detail`, `inspect_media_metadata`, `batch_process_media`, `POST /api/media/batch`, `POST /api/media/metadata`).
+- **Tamper-evident hash-chained JSONL custody log (`wtk/custody.py`, `custody-add`, `custody-verify`):** Append-only `0600` log with `prev_hash`, optional HMAC-SHA256, secret redaction, and external `expected_head` truncation detection.
+- **Investigator notes, acquisition logs & searchable forensic event history** (`add_investigator_note`, `record_acquisition_log`, `search_events`, `POST /api/evidence/notes`, `POST /api/evidence/acquisition`, `GET /api/evidence/events`).
+- **Self-contained HTML Forensic Report** (`write_html_forensic_report`, `GET /api/report/html`) with explicit non-certification notice.
+- **Android/Termux/ADB compatibility diagnostics & interrupted-transfer resume planner** (`generate_device_compatibility_report`, `plan_resumable_transfer`, `GET /api/adb/compatibility`, `POST /api/adb/resume-plan`, `python main.py device-compat`).
+
+### Added — Security, UI/UX, Packaging & Tests (Phases 8–12)
+- **Per-client sliding-window API rate limiter** (`SlidingWindowRateLimiter` in `wtk/web_security.py`, `429 Too Many Requests` + `Retry-After`, configurable via `WRE_RATE_LIMIT_PER_MIN`).
+- **Safe ZIP archive extraction** (`safe_extract_zip`: Zip-Slip, symlink, file-count, and zip-bomb ratio protections).
+- **Optional AES-256-GCM encrypted export bundles** (`encrypt_export_bundle` / `decrypt_export_bundle`, `POST /api/export/encrypt`, `python main.py encrypt-bundle`).
+- **Dashboard v3.0 controls** wired to all new endpoints, plus accessible confirmation modal and paginated media controls.
+- **Cross-platform packaging**: `start.bat`, `scripts/install-linux-macos.sh`, `scripts/install-windows.ps1`, `.env.example`, updated `scripts/termux-install.sh` (`--check-only`), and CI `mypy` check.
+- **New documentation**: `docs/PRIVACY.md`, `docs/ARCHITECTURE.md`, `docs/BACKUP-COMPATIBILITY-REPORT.md`, and `docs/TEST-REPORT.md`.
+- **New v3.0 regression test suite** (`tests/test_v3_capabilities.py`).
+
 ## [2.1.0] — 2026-12-09 (Security release)
 
 Full findings, CWE mapping and evidence: [`docs/SECURITY-AUDIT-2026-12.md`](docs/SECURITY-AUDIT-2026-12.md).
